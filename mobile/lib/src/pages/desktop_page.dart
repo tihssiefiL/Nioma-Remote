@@ -56,6 +56,10 @@ class _DesktopPageState extends State<DesktopPage>
   void _startTimer() {
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!mounted) return;
+      // 被其他页面（新建任务 / 任务详情 / 设置等）覆盖时暂停轮询，避免打字时被打断。
+      final route = ModalRoute.of(context);
+      if (route != null && !route.isCurrent) return;
       _refresh();
     });
   }
@@ -75,6 +79,7 @@ class _DesktopPageState extends State<DesktopPage>
   @override
   void dispose() {
     _timer?.cancel();
+    _session.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _tabs.removeListener(_onTabChanged);
     _tabs.dispose();
@@ -105,6 +110,7 @@ class _DesktopPageState extends State<DesktopPage>
         final updated = _profile.copyWith(projects: projects);
         await widget.repository.save(updated);
         _profile = updated;
+        _session.dispose();
         _session = DesktopSession(updated);
       }
       if (_projectFilter != null && !projects.any((project) => project.id == _projectFilter)) {
@@ -173,6 +179,7 @@ class _DesktopPageState extends State<DesktopPage>
     final updated = _profile.copyWith(selectedEndpointUrl: chosen.url);
     await widget.repository.save(updated);
     if (!mounted) return;
+    _session.dispose();
     setState(() {
       _profile = updated;
       _session = DesktopSession(updated);

@@ -11,12 +11,19 @@ class DesktopSession {
   DeviceIdentity get identity =>
       DeviceIdentity(seedB64: profile.identitySeedB64, publicKeyB64: profile.publicKeyB64);
 
-  RemoteApiClient get api => RemoteApiClient(
-        baseUrl: profile.baseUrl,
-        certFingerprint: profile.certFingerprint,
-        clientCertPem: profile.clientCertPem,
-        clientKeyPem: profile.tlsPrivateKeyPem,
-      );
+  late final RemoteApiClient _api = RemoteApiClient(
+    baseUrl: profile.baseUrl,
+    certFingerprint: profile.certFingerprint,
+    clientCertPem: profile.clientCertPem,
+    clientKeyPem: profile.tlsPrivateKeyPem,
+  );
+
+  RemoteApiClient get api => _api;
+
+  /// 释放复用的连接（切换线路 / 关闭页面时调用）。
+  void dispose() {
+    _api.close();
+  }
 
   Future<dynamic> _rpc(String method, [Object? params, String? requestId]) => api.rpc(
         identity: identity,

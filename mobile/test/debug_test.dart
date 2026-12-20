@@ -62,7 +62,7 @@ void main() {
     final log = DebugLog.instance;
     log.clear();
     final identity = await DeviceIdentity.generate();
-    const client = RemoteApiClient(baseUrl: 'https://127.0.0.1:1', certFingerprint: 'fp');
+    final client = RemoteApiClient(baseUrl: 'https://127.0.0.1:1', certFingerprint: 'fp');
     await expectLater(
       client.rpc(
         identity: identity,

@@ -78,6 +78,8 @@ flutter analyze
 flutter test
 flutter run -d <android-device>
 flutter build apk --debug
+# 真机体验请用 release 包（debug 包是 JIT，流畅度明显较差）
+flutter build apk --release
 ```
 
 功能与页面：

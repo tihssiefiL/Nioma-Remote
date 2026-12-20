@@ -45,12 +45,22 @@ class RemoteApiClient {
   final String? clientCertPem;
   final String? clientKeyPem;
 
-  const RemoteApiClient({
+  RemoteApiClient({
     required this.baseUrl,
     required this.certFingerprint,
     this.clientCertPem,
     this.clientKeyPem,
   });
+
+  HttpClient? _httpClient;
+
+  HttpClient get _client => _httpClient ??= _newHttpClient();
+
+  /// 关闭复用的连接（切换线路 / 释放会话时调用）。
+  void close() {
+    _httpClient?.close(force: true);
+    _httpClient = null;
+  }
 
   String get _base => baseUrl.replaceAll(RegExp(r'/+$'), '');
 
@@ -82,7 +92,7 @@ class RemoteApiClient {
     Map<String, dynamic> body, {
     Duration timeout = const Duration(seconds: 12),
   }) async {
-    final client = _newHttpClient();
+    final client = _client;
     final uri = Uri.parse('$_base$path');
     final method = body['method'] is String ? body['method'] as String : null;
     final stopwatch = Stopwatch()..start();
@@ -170,8 +180,6 @@ class RemoteApiClient {
     } catch (error) {
       record(ok: false, code: 'UNEXPECTED', message: '$error');
       rethrow;
-    } finally {
-      client.close(force: true);
     }
   }
 
