@@ -301,6 +301,27 @@ class WorkerAwaitingApproval {
       );
 }
 
+class WorkerMessage {
+  final String id;
+  final int at;
+  final String content;
+  final int attempt;
+
+  const WorkerMessage({
+    required this.id,
+    required this.at,
+    required this.content,
+    required this.attempt,
+  });
+
+  factory WorkerMessage.fromJson(Map<String, dynamic> json) => WorkerMessage(
+        id: _asString(json['id']),
+        at: _asInt(json['at']),
+        content: _asString(json['content']),
+        attempt: _asInt(json['attempt'], 1),
+      );
+}
+
 class WorkerTask {
   final String id;
   final String projectId;
@@ -313,6 +334,7 @@ class WorkerTask {
   final String? error;
   final WorkerAwaitingApproval? awaitingApproval;
   final WorkerTaskResult? result;
+  final List<WorkerMessage> messages;
 
   const WorkerTask({
     required this.id,
@@ -326,6 +348,7 @@ class WorkerTask {
     this.error,
     this.awaitingApproval,
     this.result,
+    this.messages = const <WorkerMessage>[],
   });
 
   bool get isTerminal => terminalWorkerStatuses.contains(status);
@@ -334,6 +357,13 @@ class WorkerTask {
   factory WorkerTask.fromJson(Map<String, dynamic> json) {
     final awaitingRaw = json['awaitingApproval'];
     final resultRaw = json['result'];
+    final messages = <WorkerMessage>[];
+    final rawMessages = json['messages'];
+    if (rawMessages is List) {
+      for (final item in rawMessages) {
+        if (item is Map) messages.add(WorkerMessage.fromJson(asJsonMap(item)));
+      }
+    }
     return WorkerTask(
       id: _asString(json['id']),
       projectId: _asString(json['projectId']),
@@ -349,6 +379,7 @@ class WorkerTask {
       awaitingApproval:
           awaitingRaw is Map ? WorkerAwaitingApproval.fromJson(asJsonMap(awaitingRaw)) : null,
       result: resultRaw is Map ? WorkerTaskResult.fromJson(asJsonMap(resultRaw)) : null,
+      messages: messages,
     );
   }
 }

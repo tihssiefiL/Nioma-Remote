@@ -388,6 +388,34 @@ class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObse
           ],
         ),
       ),
+      if (task.messages.isNotEmpty)
+        _section(
+          context,
+          '消息记录（${task.messages.length}）',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final message in [...task.messages].reversed)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '第 ${message.attempt} 轮 · ${formatDateTime(message.at)}',
+                        style: theme.textTheme.labelSmall?.copyWith(color: scheme.outline),
+                      ),
+                      const SizedBox(height: 2),
+                      SelectableText(
+                        message.content,
+                        style: theme.textTheme.bodySmall?.copyWith(height: 1.45),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
       if (_approvals.isNotEmpty || task.status == 'waiting_approval') ...[
         Padding(
           padding: const EdgeInsets.fromLTRB(4, 6, 4, 6),
