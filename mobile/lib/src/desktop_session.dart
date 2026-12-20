@@ -76,6 +76,7 @@ class DesktopSession {
     required String title,
     required String description,
     List<String> acceptanceCriteria = const <String>[],
+    String mode = 'readonly',
     required int expiresAt,
   }) async {
     final params = <String, dynamic>{
@@ -84,6 +85,7 @@ class DesktopSession {
       'title': title,
       'description': description,
       if (acceptanceCriteria.isNotEmpty) 'acceptanceCriteria': acceptanceCriteria,
+      'mode': mode,
       'expiresAt': expiresAt,
     };
     final result = await _rpc('tasks/submit', params, requestId);

@@ -15,6 +15,7 @@ class _PendingSubmission {
   final String title;
   final String description;
   final List<String> acceptance;
+  final String mode;
   final int expiresAt;
 
   const _PendingSubmission({
@@ -23,6 +24,7 @@ class _PendingSubmission {
     required this.title,
     required this.description,
     required this.acceptance,
+    required this.mode,
     required this.expiresAt,
   });
 
@@ -31,10 +33,12 @@ class _PendingSubmission {
     required String title,
     required String description,
     required List<String> acceptance,
+    required String mode,
   }) =>
       this.projectId == projectId &&
       this.title == title &&
       this.description == description &&
+      this.mode == mode &&
       listEquals(this.acceptance, acceptance);
 }
 
@@ -58,6 +62,7 @@ class _SubmitTaskPageState extends State<SubmitTaskPage> {
   final TextEditingController _criteriaController = TextEditingController();
 
   String? _projectId;
+  String _mode = 'readonly';
   _PendingSubmission? _pending;
   bool _submitting = false;
   String? _error;
@@ -100,6 +105,7 @@ class _SubmitTaskPageState extends State<SubmitTaskPage> {
         .map((line) => line.trim())
         .where((line) => line.isNotEmpty)
         .toList(growable: false);
+    final mode = _mode;
 
     var pending = _pending;
     final reuse = pending != null &&
@@ -108,6 +114,7 @@ class _SubmitTaskPageState extends State<SubmitTaskPage> {
           title: title,
           description: description,
           acceptance: acceptance,
+          mode: mode,
         );
     if (!reuse) {
       pending = _PendingSubmission(
@@ -116,6 +123,7 @@ class _SubmitTaskPageState extends State<SubmitTaskPage> {
         title: title,
         description: description,
         acceptance: acceptance,
+        mode: mode,
         expiresAt: DateTime.now().millisecondsSinceEpoch + 60 * 1000,
       );
       _pending = pending;
@@ -132,6 +140,7 @@ class _SubmitTaskPageState extends State<SubmitTaskPage> {
         title: request.title,
         description: request.description,
         acceptanceCriteria: request.acceptance,
+        mode: request.mode,
         expiresAt: request.expiresAt,
       );
       if (!mounted) return;
@@ -171,7 +180,7 @@ class _SubmitTaskPageState extends State<SubmitTaskPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('新建只读任务')),
+      appBar: AppBar(title: const Text('新建任务')),
       body: _created != null ? _buildSuccess(context, _created!) : _buildForm(context),
     );
   }
@@ -257,10 +266,39 @@ class _SubmitTaskPageState extends State<SubmitTaskPage> {
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
       children: [
         if (_error != null) ErrorBanner(message: _error!),
-        const InfoBanner(
-          message: '远程只提交只读任务：桌面按只读方式运行，不会修改项目文件；任务先进入桌面队列，桌面返回任务号后才显示「已接单」。',
-          icon: Icons.lock_outline,
+        InfoBanner(
+          message: _mode == 'write'
+              ? '写任务：桌面按 Worker 审批策略执行——普通命令自动放行；高危命令与授权目录外写入会停在待审批，需要在手机「待审批」处理或由桌面确认。需要设备有「提交写任务」权限。桌面返回任务号后才显示「已接单」。'
+              : '只读任务：桌面按只读方式运行，不会修改项目文件，也不加载写入/命令类工具；任务先进入桌面队列，桌面返回任务号后才显示「已接单」。',
+          icon: _mode == 'write' ? Icons.edit_outlined : Icons.lock_outline,
         ),
+        Text('任务类型', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            ChoiceChip(
+              label: const Text('只读任务'),
+              selected: _mode == 'readonly',
+              onSelected: (_) => setState(() => _mode = 'readonly'),
+            ),
+            ChoiceChip(
+              label: const Text('写任务（可修改项目文件）'),
+              selected: _mode == 'write',
+              onSelected: (_) => setState(() => _mode = 'write'),
+            ),
+          ],
+        ),
+        if (_mode == 'write')
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              '写任务需要桌面为该设备开启「提交写任务」权限；高危操作仍需在待审批中批准。',
+              style: theme.textTheme.bodySmall?.copyWith(color: scheme.error, height: 1.4),
+            ),
+          ),
+        const SizedBox(height: 14),
         Text('项目', style: theme.textTheme.titleSmall),
         const SizedBox(height: 6),
         if (projects.isEmpty)

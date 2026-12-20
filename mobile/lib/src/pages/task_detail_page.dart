@@ -314,7 +314,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObse
                     ),
                   ),
                   Text(
-                    task.input.mode == 'readonly' ? '只读' : (task.input.mode ?? '默认'),
+                    task.input.mode == 'readonly' ? '只读' : '写任务',
                     style: theme.textTheme.labelSmall?.copyWith(color: scheme.outline),
                   ),
                 ],
@@ -634,7 +634,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObse
             const SizedBox(height: 4),
             Text(
               canSubmit
-                  ? '只能对自己提交的任务追加消息；远程任务仍按只读模式执行。'
+                  ? '只能对自己提交的任务追加消息；只读任务仍不能写入，写任务仍按桌面审批策略处理。'
                   : '当前设备没有「提交只读任务」权限，不能追加消息。',
               style: theme.textTheme.bodySmall?.copyWith(color: scheme.outline, height: 1.35),
             ),

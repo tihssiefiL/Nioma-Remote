@@ -281,7 +281,7 @@ class _DesktopPageState extends State<DesktopPage>
           ? FloatingActionButton.extended(
               onPressed: _openSubmit,
               icon: const Icon(Icons.add),
-              label: const Text('新建只读任务'),
+              label: const Text('新建任务'),
             )
           : null,
       body: Column(
@@ -413,7 +413,7 @@ class _DesktopPageState extends State<DesktopPage>
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '点右下角「新建只读任务」可提交一个只读 Worker 任务；外部接管（MCP）提交的写任务也会出现在这里。',
+                    '点右下角「新建任务」可提交只读或写 Worker 任务；外部接管（MCP）提交的任务也会出现在这里。',
                     textAlign: TextAlign.center,
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: Theme.of(context).colorScheme.onSurfaceVariant,
