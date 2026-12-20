@@ -38,6 +38,11 @@ func main() {
 	flag.BoolVar(&showVersion, "version", false, "打印版本后退出")
 	flag.Parse()
 
+	// 由 Nioma 托管启动时通过环境变量传 Token，避免出现在进程参数里。
+	if strings.TrimSpace(token) == "" {
+		token = strings.TrimSpace(os.Getenv("NIOMA_BRIDGE_TOKEN"))
+	}
+
 	if showVersion {
 		fmt.Println("nioma-bridge", bridgeVersion)
 		return

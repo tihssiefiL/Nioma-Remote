@@ -61,6 +61,7 @@ GOOS=windows GOARCH=amd64 go build -o nioma-bridge.exe .
 - 每 10 秒心跳 `POST /remote/bridge/heartbeat`（Bridge Token 鉴权）上报端点并取回有效设备 ID；Bridge 不在线时，Nioma 的配对载荷里没有直连地址，App 会提示先启动 Bridge 并重新生成配对码。
 - 路由：`POST /v1/pair`、`POST /v1/pair/status`、`POST /v1/rpc`（仅 POST，请求体上限 64 KiB）。`/v1/pair` 会截留手机附带的 `tlsPublicKeyPem`（不转发给 Nioma），桌面确认后由 `pair/status` 响应下发 `clientCertPem`。
 - 退出/崩溃不影响 Nioma 的 MCP 外部接管通道；电脑睡眠或 Nioma/Bridge 退出时 App 显示离线。
+- 可由 Nioma 桌面端自动托管启动：启用远程连接且已有 Bridge 凭据时自动拉起子进程（Token 通过环境变量 `NIOMA_BRIDGE_TOKEN` 传入，不出现在进程参数中；配置/证书在 Nioma 配置目录的 `bridge/` 下），设置页可手动启动/停止，退出 Nioma 时自动停止；可用 `NIOMA_BRIDGE_BIN` 指定可执行文件路径。
 
 ## mobile（Flutter）
 
