@@ -237,6 +237,39 @@ void main() {
     });
   });
 
+  group('task progress model', () {
+    test('parses live progress and phase labels', () {
+      final progress = RemoteTaskProgress.fromJson({
+        'taskId': 'wt-1',
+        'status': 'running',
+        'phase': 'tool',
+        'text': '正在读取配置',
+        'thinking': '先看 package.json',
+        'activeTool': 'read',
+        'steps': [
+          {'name': 'bash', 'status': 'ok'},
+          {'name': 'read', 'status': 'running'},
+        ],
+        'updatedAt': 123,
+      });
+      expect(progress.phaseLabel, '正在调用工具：read');
+      expect(progress.text, '正在读取配置');
+      expect(progress.thinking, '先看 package.json');
+      expect(progress.steps.map((step) => step.name).toList(), ['bash', 'read']);
+
+      final thinking = RemoteTaskProgress.fromJson({
+        'taskId': 'wt-1',
+        'status': 'running',
+        'phase': 'thinking',
+        'text': '',
+        'steps': [],
+        'updatedAt': 1,
+      });
+      expect(thinking.phaseLabel, '正在思考…');
+      expect(thinking.thinking, isNull);
+    });
+  });
+
   group('profile repository', () {
     DesktopProfile sample() => const DesktopProfile(
           id: 'rd-1',

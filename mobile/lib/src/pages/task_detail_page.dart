@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_markdown/flutter_markdown.dart';
 
 import '../api_client.dart';
 import '../desktop_session.dart';
@@ -29,9 +30,12 @@ class TaskDetailPage extends StatefulWidget {
 class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObserver {
   WorkerTask? _task;
   List<RemoteApprovalEntry> _approvals = const <RemoteApprovalEntry>[];
+  RemoteTaskProgress? _progress;
+  final TextEditingController _messageController = TextEditingController();
   bool _loading = true;
   bool _inFlight = false;
   bool _cancelling = false;
+  bool _sending = false;
   String? _error;
   Timer? _timer;
 
@@ -67,8 +71,19 @@ class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObse
   @override
   void dispose() {
     _timer?.cancel();
+    _messageController.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  Future<RemoteTaskProgress?> _fetchProgress() async {
+    try {
+      return await widget.session.getTaskProgress(widget.taskId);
+    } on RemoteApiException catch (error) {
+      // 兼容尚未提供进度 RPC 的旧桌面主进程。
+      if (error.code == 'REMOTE_METHOD_UNKNOWN') return null;
+      rethrow;
+    }
   }
 
   Future<void> _load() async {
@@ -78,19 +93,24 @@ class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObse
       final results = await Future.wait<dynamic>([
         widget.session.getTask(widget.taskId),
         widget.session.listApprovals(taskId: widget.taskId),
+        _fetchProgress(),
       ]);
       if (!mounted) return;
       final task = results[0] as WorkerTask;
       final approvals = results[1] as List<RemoteApprovalEntry>;
+      final progress = results[2] as RemoteTaskProgress?;
       setState(() {
         _task = task;
         _approvals = approvals;
+        _progress = progress;
         _loading = false;
         _error = null;
       });
       if (task.isTerminal) {
         _timer?.cancel();
         _timer = null;
+      } else if (_timer == null) {
+        _startTimer();
       }
     } on RemoteApiException catch (error) {
       if (mounted) {
@@ -182,6 +202,40 @@ class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObse
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
     } finally {
       await _load();
+    }
+  }
+
+  Future<void> _sendMessage() async {
+    final task = _task;
+    final content = _messageController.text.trim();
+    if (task == null || content.isEmpty || _sending) return;
+    setState(() => _sending = true);
+    try {
+      final updated = await widget.session.sendMessage(task.id, content);
+      if (!mounted) return;
+      _messageController.clear();
+      setState(() {
+        _sending = false;
+        _task = updated;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已发送，桌面会在同一会话里继续处理')),
+      );
+      if (!updated.isTerminal && _timer == null) _startTimer();
+      await _load();
+    } on RemoteApiException catch (error) {
+      if (!mounted) return;
+      setState(() => _sending = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('发送失败：${error.message}')));
+      await _load();
+    } on RemoteTransportException catch (error) {
+      if (!mounted) return;
+      setState(() => _sending = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('发送失败：${error.message}')));
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _sending = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('发送失败：$error')));
     }
   }
 
@@ -304,6 +358,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObse
           ),
         ),
       ),
+      if (_progress != null || !task.isTerminal) _liveSection(context, task),
       _section(
         context,
         '任务说明',
@@ -383,6 +438,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObse
             ),
           ),
         ),
+      _followUpCard(context, task),
       if (!task.isTerminal)
         Padding(
           padding: const EdgeInsets.only(top: 2),
@@ -421,6 +477,196 @@ class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObse
         style: theme.textTheme.bodySmall?.copyWith(color: scheme.outline),
       ),
     ];
+  }
+
+  Widget _liveSection(BuildContext context, WorkerTask task) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final progress = _progress;
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    progress?.phaseLabel ??
+                        (task.status == 'waiting_approval' ? '等待桌面审批…' : '正在同步桌面进度…'),
+                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                if (progress != null)
+                  Text(
+                    formatClock(progress.updatedAt),
+                    style: theme.textTheme.bodySmall?.copyWith(color: scheme.outline),
+                  ),
+              ],
+            ),
+            if (progress != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                '任务状态：${task.statusLabel}',
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+              ),
+              if (progress.steps.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text('最近工具步骤', style: theme.textTheme.labelMedium?.copyWith(color: scheme.outline)),
+                const SizedBox(height: 4),
+                for (final step in progress.steps)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 3),
+                    child: Row(
+                      children: [
+                        Icon(
+                          step.status == 'running'
+                              ? Icons.autorenew
+                              : step.status == 'ok'
+                                  ? Icons.check_circle_outline
+                                  : Icons.error_outline,
+                          size: 15,
+                          color: step.status == 'running'
+                              ? scheme.primary
+                              : step.status == 'ok'
+                                  ? scheme.onSurfaceVariant
+                                  : scheme.error,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            step.name,
+                            style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
+                          ),
+                        ),
+                        Text(
+                          step.status == 'running' ? '执行中' : step.status == 'ok' ? '完成' : '失败',
+                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.outline),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+              if (progress.thinking != null) ...[
+                const SizedBox(height: 10),
+                Text('思考过程', style: theme.textTheme.labelMedium?.copyWith(color: scheme.outline)),
+                const SizedBox(height: 4),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 180),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      progress.thinking!,
+                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.45),
+                    ),
+                  ),
+                ),
+              ],
+              if (progress.text.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text('正在输出', style: theme.textTheme.labelMedium?.copyWith(color: scheme.outline)),
+                const SizedBox(height: 4),
+                SelectableText(
+                  progress.text,
+                  style: theme.textTheme.bodyMedium?.copyWith(height: 1.5),
+                ),
+              ],
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _followUpCard(BuildContext context, WorkerTask task) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final canSubmit = widget.profile.permissions.contains('submit');
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.forum_outlined, size: 18, color: scheme.primary),
+                const SizedBox(width: 6),
+                Text(
+                  task.isTerminal ? '继续对话' : '追加消息',
+                  style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              task.isTerminal
+                  ? '任务已结束；发送后会在同一会话里开启新一轮（第 ${task.attempt + 1} 次尝试）。'
+                  : '任务仍在进行；消息会追加到下一轮尝试。',
+              style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _messageController,
+              minLines: 2,
+              maxLines: 4,
+              enabled: canSubmit && !_sending,
+              decoration: const InputDecoration(
+                hintText: '输入要追加的消息…',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton.icon(
+                onPressed: canSubmit && !_sending ? _sendMessage : null,
+                icon: _sending
+                    ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.send_outlined),
+                label: Text(_sending ? '发送中…' : '发送'),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              canSubmit
+                  ? '只能对自己提交的任务追加消息；远程任务仍按只读模式执行。'
+                  : '当前设备没有「提交只读任务」权限，不能追加消息。',
+              style: theme.textTheme.bodySmall?.copyWith(color: scheme.outline, height: 1.35),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  MarkdownStyleSheet _markdownStyle(ThemeData theme) {
+    final scheme = theme.colorScheme;
+    return MarkdownStyleSheet.fromTheme(theme).copyWith(
+      p: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
+      h1: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+      h2: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+      h3: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+      code: TextStyle(
+        fontFamily: 'monospace',
+        fontSize: 12.5,
+        backgroundColor: scheme.surfaceContainerHighest,
+      ),
+      codeblockPadding: const EdgeInsets.all(10),
+      codeblockDecoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      blockquoteDecoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
+        border: Border(left: BorderSide(color: scheme.primary, width: 3)),
+      ),
+      listBullet: theme.textTheme.bodyMedium,
+    );
   }
 
   Widget _section(BuildContext context, String title, Widget child) {
@@ -489,10 +735,17 @@ class _TaskDetailPageState extends State<TaskDetailPage> with WidgetsBindingObse
               ],
             ),
             const SizedBox(height: 8),
-            SelectableText(
-              result.summary.isEmpty ? '（桌面未返回摘要）' : result.summary,
-              style: theme.textTheme.bodyMedium?.copyWith(height: 1.5),
-            ),
+            if (result.summary.isEmpty)
+              SelectableText(
+                '（桌面未返回摘要）',
+                style: theme.textTheme.bodyMedium?.copyWith(height: 1.5),
+              )
+            else
+              MarkdownBody(
+                data: result.summary,
+                selectable: true,
+                styleSheet: _markdownStyle(theme),
+              ),
             const SizedBox(height: 10),
             Text('改动文件（${result.changedFiles.length}）', style: theme.textTheme.labelMedium?.copyWith(color: scheme.outline)),
             const SizedBox(height: 4),

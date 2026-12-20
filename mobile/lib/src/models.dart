@@ -457,6 +457,82 @@ class RemoteApprovalDecideResult {
       );
 }
 
+/* ------------------------------ 实时进度 ------------------------------ */
+
+class RemoteTaskProgressStep {
+  final String name;
+  final String status;
+
+  const RemoteTaskProgressStep({required this.name, required this.status});
+
+  factory RemoteTaskProgressStep.fromJson(Map<String, dynamic> json) => RemoteTaskProgressStep(
+        name: _asString(json['name']),
+        status: _asString(json['status'], 'running'),
+      );
+}
+
+/// 执行中任务的实时进度（桌面按运行快照生成；排队 / 终态时 RPC 返回 null）。
+class RemoteTaskProgress {
+  final String taskId;
+  final String status;
+  final String phase;
+  final String text;
+  final String? thinking;
+  final String? activeTool;
+  final List<RemoteTaskProgressStep> steps;
+  final int updatedAt;
+
+  const RemoteTaskProgress({
+    required this.taskId,
+    required this.status,
+    required this.phase,
+    required this.text,
+    this.thinking,
+    this.activeTool,
+    required this.steps,
+    required this.updatedAt,
+  });
+
+  factory RemoteTaskProgress.fromJson(Map<String, dynamic> json) {
+    final stepList = <RemoteTaskProgressStep>[];
+    final rawSteps = json['steps'];
+    if (rawSteps is List) {
+      for (final item in rawSteps) {
+        if (item is Map) stepList.add(RemoteTaskProgressStep.fromJson(asJsonMap(item)));
+      }
+    }
+    return RemoteTaskProgress(
+      taskId: _asString(json['taskId']),
+      status: _asString(json['status']),
+      phase: _asString(json['phase'], 'idle'),
+      text: _asString(json['text']),
+      thinking: json['thinking'] is String && (json['thinking'] as String).isNotEmpty
+          ? json['thinking'] as String
+          : null,
+      activeTool: json['activeTool'] is String && (json['activeTool'] as String).isNotEmpty
+          ? json['activeTool'] as String
+          : null,
+      steps: stepList,
+      updatedAt: _asInt(json['updatedAt']),
+    );
+  }
+
+  String get phaseLabel {
+    switch (phase) {
+      case 'thinking':
+        return '正在思考…';
+      case 'writing':
+        return '正在生成回复…';
+      case 'tool':
+        return activeTool == null || activeTool!.isEmpty ? '正在调用工具…' : '正在调用工具：$activeTool';
+      case 'waiting_approval':
+        return '等待桌面审批…';
+      default:
+        return '执行中…';
+    }
+  }
+}
+
 /* ------------------------------ 本机设备档案 ----------------------------- */
 
 const remotePermissionLabels = <String, String>{

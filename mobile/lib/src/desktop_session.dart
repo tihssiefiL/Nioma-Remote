@@ -108,6 +108,19 @@ class DesktopSession {
         .toList();
   }
 
+  /// 进行中任务的实时进度；没有进行中的 run 时返回 null。
+  Future<RemoteTaskProgress?> getTaskProgress(String taskId) async {
+    final result = await _rpc('tasks/progress', {'taskId': taskId});
+    if (result is Map) return RemoteTaskProgress.fromJson(asJsonMap(result));
+    return null;
+  }
+
+  /// 向任务追加消息（同一会话继续 / 返工）；仅自己提交的任务可用。
+  Future<WorkerTask> sendMessage(String taskId, String content) async {
+    final result = await _rpc('tasks/message', {'taskId': taskId, 'content': content});
+    return WorkerTask.fromJson(asJsonMap(result));
+  }
+
   Future<RemoteApprovalDecideResult> decideApproval({
     required String interactionId,
     required String decision,
