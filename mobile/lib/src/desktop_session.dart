@@ -1,0 +1,114 @@
+import 'api_client.dart';
+import 'models.dart';
+import 'signing.dart';
+
+/// 一个已配对桌面的会话封装：把协议 RPC 映射成业务方法（任务、审批、项目）。
+class DesktopSession {
+  DesktopSession(this.profile);
+
+  final DesktopProfile profile;
+
+  DeviceIdentity get identity =>
+      DeviceIdentity(seedB64: profile.identitySeedB64, publicKeyB64: profile.publicKeyB64);
+
+  RemoteApiClient get api => RemoteApiClient(
+        baseUrl: profile.baseUrl,
+        certFingerprint: profile.certFingerprint,
+        clientCertPem: profile.clientCertPem,
+        clientKeyPem: profile.tlsPrivateKeyPem,
+      );
+
+  Future<dynamic> _rpc(String method, [Object? params, String? requestId]) => api.rpc(
+        identity: identity,
+        deviceId: profile.id,
+        method: method,
+        params: params,
+        requestId: requestId,
+      );
+
+  Future<int> helloVersion() async {
+    final result = await _rpc('hello');
+    if (result is Map && result['protocolVersion'] is int) {
+      return result['protocolVersion'] as int;
+    }
+    return 0;
+  }
+
+  Future<List<RemoteProjectSummary>> listProjects() async {
+    final result = await _rpc('projects/list');
+    return (result as List? ?? const [])
+        .whereType<Map>()
+        .map((item) => RemoteProjectSummary.fromJson(asJsonMap(item)))
+        .where((project) => project.id.isNotEmpty)
+        .toList();
+  }
+
+  Future<List<WorkerTask>> listTasks({String? projectId, int? limit}) async {
+    final params = <String, dynamic>{
+      if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
+      if (limit != null) 'limit': limit,
+    };
+    final result = await _rpc('tasks/list', params.isEmpty ? null : params);
+    return (result as List? ?? const [])
+        .whereType<Map>()
+        .map((item) => WorkerTask.fromJson(asJsonMap(item)))
+        .where((task) => task.id.isNotEmpty)
+        .toList();
+  }
+
+  Future<WorkerTask> getTask(String taskId) async {
+    final result = await _rpc('tasks/get', {'taskId': taskId});
+    return WorkerTask.fromJson(asJsonMap(result));
+  }
+
+  /// 只读任务提交：requestId 为幂等键，重试时复用同一 requestId 与同一内容。
+  /// 有效期由调用方给出（毫秒时间戳，需在桌面允许的 5 分钟窗口内）。
+  Future<WorkerTask> submitTask({
+    required String requestId,
+    required String projectId,
+    required String title,
+    required String description,
+    List<String> acceptanceCriteria = const <String>[],
+    required int expiresAt,
+  }) async {
+    final params = <String, dynamic>{
+      'requestId': requestId,
+      'projectId': projectId,
+      'title': title,
+      'description': description,
+      if (acceptanceCriteria.isNotEmpty) 'acceptanceCriteria': acceptanceCriteria,
+      'expiresAt': expiresAt,
+    };
+    final result = await _rpc('tasks/submit', params, requestId);
+    return WorkerTask.fromJson(asJsonMap(result));
+  }
+
+  Future<WorkerTask> cancelTask(String taskId) async {
+    final result = await _rpc('tasks/cancel', {'taskId': taskId});
+    return WorkerTask.fromJson(asJsonMap(result));
+  }
+
+  Future<List<RemoteApprovalEntry>> listApprovals({String? taskId, String? projectId}) async {
+    final params = <String, dynamic>{
+      if (taskId != null && taskId.isNotEmpty) 'taskId': taskId,
+      if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
+    };
+    final result = await _rpc('approvals/list', params.isEmpty ? null : params);
+    return (result as List? ?? const [])
+        .whereType<Map>()
+        .map((item) => RemoteApprovalEntry.fromJson(asJsonMap(item)))
+        .where((entry) => entry.id.isNotEmpty)
+        .toList();
+  }
+
+  Future<RemoteApprovalDecideResult> decideApproval({
+    required String interactionId,
+    required String decision,
+  }) async {
+    final result = await _rpc('approvals/decide', {
+      'interactionId': interactionId,
+      'decision': decision,
+    });
+    return RemoteApprovalDecideResult.fromJson(asJsonMap(result));
+  }
+}
