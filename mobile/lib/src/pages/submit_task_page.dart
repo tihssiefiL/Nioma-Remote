@@ -365,7 +365,9 @@ class _SubmitTaskPageState extends State<SubmitTaskPage> {
           label: Text(
             _submitting
                 ? '提交中…（尚未接单）'
-                : (_pending != null && _error != null ? '重试提交' : '提交只读任务'),
+                : (_pending != null && _error != null
+                    ? '重试提交'
+                    : (_mode == 'write' ? '提交写任务' : '提交只读任务')),
           ),
         ),
         if (_submitting) ...[
