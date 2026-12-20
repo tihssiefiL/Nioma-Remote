@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models.dart';
 import '../store.dart';
 import '../widgets/error_banner.dart';
+import 'debug_page.dart';
 import 'desktop_page.dart';
 import 'pair_page.dart';
 
@@ -94,7 +95,18 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(title: const Text('Nioma 远程')),
+      appBar: AppBar(
+        title: const Text('Nioma 远程'),
+        actions: [
+          IconButton(
+            tooltip: '调试诊断',
+            icon: const Icon(Icons.bug_report_outlined),
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => DebugPage(repository: _repository)),
+            ),
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _pair,
         icon: const Icon(Icons.qr_code_scanner),

@@ -90,3 +90,4 @@ flutter build apk --debug
   - 待审批：按桌面返回的 `risk` / `canApprove` / `canReject` / `requiresLongPress` 展示；普通风险单次确认批准；高危与越界写入长按 1.5 秒后再确认一次，越界写入强制显示完整目标路径与预览；`denied` 项无批准/拒绝按钮；无权限或他人任务给出置灰原因。
 - **存储**：档案（含设备 Ed25519 种子、TLS 客户端私钥、Bridge 签发的客户端证书、端点列表）存 `flutter_secure_storage`（Android 加密私有存储 / iOS Keychain）；尚未接入 Android Keystore 硬件密钥绑定。
 - **平台配置**：Android 已加 `INTERNET` / `CAMERA` 权限与中文应用名 `Nioma 远程`；iOS `Info.plist` 已加相机与本地网络用途说明（保留 iOS 工程与跨平台 Dart 代码）。
+- **调试诊断**：首页右上角进入；展示运行环境与已配对桌面摘要（设备、桌面指纹、权限、线路，不含私钥与证书内容），可逐线路测试 `hello`（延迟与错误），查看最近请求日志（方法、主机、结果、错误码、耗时；不含任务正文、签名、配对码），一键复制诊断信息与清空日志。

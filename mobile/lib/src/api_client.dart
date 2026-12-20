@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart' as crypto;
 
+import 'debug_log.dart';
 import 'models.dart';
 import 'signing.dart';
 
@@ -71,14 +72,44 @@ class RemoteApiClient {
     return client;
   }
 
+  String _clipMessage(String message) {
+    final singleLine = message.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return singleLine.length <= 180 ? singleLine : '${singleLine.substring(0, 180)}…';
+  }
+
   Future<Map<String, dynamic>> _postEnvelope(
     String path,
     Map<String, dynamic> body, {
     Duration timeout = const Duration(seconds: 12),
   }) async {
     final client = _newHttpClient();
+    final uri = Uri.parse('$_base$path');
+    final method = body['method'] is String ? body['method'] as String : null;
+    final stopwatch = Stopwatch()..start();
+    var recorded = false;
+
+    void record({required bool ok, int? status, String? code, String? message}) {
+      if (recorded) return;
+      recorded = true;
+      // 配对轮询成功很频繁，不进入诊断日志；失败仍记录。
+      if (ok && path == '/v1/pair/status') return;
+      stopwatch.stop();
+      DebugLog.instance.add(
+        DebugLogEntry(
+          at: DateTime.now().millisecondsSinceEpoch,
+          host: uri.host,
+          path: uri.path,
+          method: method,
+          ok: ok,
+          httpStatus: status,
+          code: code,
+          message: message == null ? null : _clipMessage(message),
+          durationMs: stopwatch.elapsedMilliseconds,
+        ),
+      );
+    }
+
     try {
-      final uri = Uri.parse('$_base$path');
       final request = await client.postUrl(uri).timeout(timeout);
       request.headers.contentType = ContentType.json;
       request.headers.set(HttpHeaders.acceptHeader, ContentType.json.mimeType);
@@ -92,11 +123,13 @@ class RemoteApiClient {
         decoded = null;
       }
       if (decoded is! Map) {
-        throw RemoteApiException(
+        final error = RemoteApiException(
           'REMOTE_INVALID_RESPONSE',
           '桌面返回了无法解析的响应（HTTP ${response.statusCode}）',
           status: response.statusCode,
         );
+        record(ok: false, status: response.statusCode, code: error.code, message: error.message);
+        throw error;
       }
       final envelope = Map<String, dynamic>.from(decoded);
       if (envelope['ok'] != true) {
@@ -107,21 +140,36 @@ class RemoteApiClient {
         final message = error is Map && error['message'] is String && (error['message'] as String).isNotEmpty
             ? error['message'] as String
             : '远程请求失败（HTTP ${response.statusCode}）';
+        record(ok: false, status: response.statusCode, code: code, message: message);
         throw RemoteApiException(code, message, status: response.statusCode);
       }
+      record(ok: true, status: response.statusCode);
       return envelope;
     } on RemoteApiException {
       rethrow;
     } on TimeoutException {
-      throw const RemoteTransportException('连接桌面超时，请检查网络或 Tailscale');
+      const message = '连接桌面超时，请检查网络或 Tailscale';
+      record(ok: false, code: 'TIMEOUT', message: message);
+      throw const RemoteTransportException(message);
     } on HandshakeException catch (error) {
-      throw RemoteTransportException('与桌面的 TLS 校验失败（${error.message}）');
+      final message = '与桌面的 TLS 校验失败（${error.message}）';
+      record(ok: false, code: 'TLS_HANDSHAKE', message: message);
+      throw RemoteTransportException(message);
     } on TlsException catch (error) {
-      throw RemoteTransportException('与桌面的 TLS 连接失败（${error.message}）');
+      final message = '与桌面的 TLS 连接失败（${error.message}）';
+      record(ok: false, code: 'TLS', message: message);
+      throw RemoteTransportException(message);
     } on SocketException catch (error) {
-      throw RemoteTransportException('无法连接桌面：${error.message}');
+      final message = '无法连接桌面：${error.message}';
+      record(ok: false, code: 'SOCKET', message: message);
+      throw RemoteTransportException(message);
     } on HttpException catch (error) {
-      throw RemoteTransportException('连接桌面失败：${error.message}');
+      final message = '连接桌面失败：${error.message}';
+      record(ok: false, code: 'HTTP', message: message);
+      throw RemoteTransportException(message);
+    } catch (error) {
+      record(ok: false, code: 'UNEXPECTED', message: '$error');
+      rethrow;
     } finally {
       client.close(force: true);
     }
@@ -164,6 +212,7 @@ class RemoteApiClient {
     Object? params,
     String? requestId,
     int? issuedAt,
+    Duration timeout = const Duration(seconds: 12),
   }) async {
     final id = requestId ?? newRequestId();
     final timestamp = issuedAt ?? DateTime.now().millisecondsSinceEpoch;
@@ -184,7 +233,7 @@ class RemoteApiClient {
       'issuedAt': timestamp,
       'signature': signature,
     };
-    final envelope = await _postEnvelope('/v1/rpc', body);
+    final envelope = await _postEnvelope('/v1/rpc', body, timeout: timeout);
     return envelope['result'];
   }
 }
