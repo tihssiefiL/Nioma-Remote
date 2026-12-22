@@ -79,6 +79,21 @@ class IrohNet {
     }
   }
 
+  /// 本机 iroh 中继连接状态（默认 n0 公共中继或自托管中继）。
+  static Future<List<({String url, bool connected})>> relays() async {
+    final raw = await _call('relayStatus');
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map(
+          (item) => (
+            url: '${item['url']}',
+            connected: item['connected'] == true,
+          ),
+        )
+        .toList(growable: false);
+  }
+
   /// 桌面线路标签：直连或中继。
   static String pathLabel(String endpointId) => describePath(_paths[endpointId]);
 

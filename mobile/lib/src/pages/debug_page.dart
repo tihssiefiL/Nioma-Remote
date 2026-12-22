@@ -49,6 +49,7 @@ class DebugPage extends StatefulWidget {
 
 class _DebugPageState extends State<DebugPage> {
   List<DesktopProfile> _profiles = const <DesktopProfile>[];
+  List<({String url, bool connected})> _relays = const [];
   final Map<String, _EndpointTestResult> _results =
       <String, _EndpointTestResult>{};
   final Set<String> _testingAll = <String>{};
@@ -64,9 +65,16 @@ class _DebugPageState extends State<DebugPage> {
   Future<void> _load() async {
     try {
       final profiles = await widget.repository.loadAll();
+      var relays = const <({String url, bool connected})>[];
+      try {
+        relays = await IrohNet.relays();
+      } catch (_) {
+        // 中继状态只用于诊断；平台通道不可用或端点未启动时忽略。
+      }
       if (!mounted) return;
       setState(() {
         _profiles = profiles.reversed.toList(growable: false);
+        _relays = relays;
         _loading = false;
         _error = null;
       });
@@ -184,6 +192,10 @@ class _DebugPageState extends State<DebugPage> {
       '时间：${DateTime.now().toIso8601String()}',
       '应用版本：$_appVersion',
       '平台：${Platform.operatingSystem} ${Platform.operatingSystemVersion}',
+      'Iroh 中继：${_relays.isEmpty ? '无' : ''}',
+      ..._relays.map(
+        (relay) => '  ${relay.url} ${relay.connected ? '已连接' : '未连接'}',
+      ),
       '已配对桌面：${_profiles.length}',
       '',
     ];
@@ -366,6 +378,18 @@ class _DebugPageState extends State<DebugPage> {
               context,
               '当前线路',
               IrohNet.pathLabel(profile.selectedEndpoint?.endpointId ?? ''),
+            ),
+            _kv(
+              context,
+              'Iroh 中继',
+              _relays.isEmpty
+                  ? '暂无'
+                  : _relays
+                        .map(
+                          (relay) =>
+                              '${relay.url}（${relay.connected ? '已连接' : '未连接'}）',
+                        )
+                        .join('；'),
             ),
             _kv(
               context,

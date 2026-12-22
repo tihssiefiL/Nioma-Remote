@@ -95,6 +95,9 @@ class IrohBridge(private val context: Context) {
                 args["data"] as String?,
             )
             "path" -> path(args["endpointId"] as String)
+            "relayStatus" -> endpoint.homeRelayStatus().map { relay ->
+                mapOf("url" to relay.url, "connected" to relay.isConnected)
+            }
             "disconnect" -> {
                 val id = args["endpointId"] as String
                 connections.remove(id)?.let { conn ->

@@ -104,11 +104,36 @@ void main() {
     expect(entries.first.toLine(), isNot(contains('signature')));
   });
 
+  testWidgets('debug page shows iroh relay connection state', (tester) async {
+    final repository = ProfileRepository(MemoryKeyValueStore());
+    await repository.save(sampleProfile());
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'relayStatus') {
+            return [
+              {
+                'url': 'https://aps1-1.relay.n0.iroh.link./',
+                'connected': false,
+              },
+            ];
+          }
+          return null;
+        });
+    await tester.pumpWidget(
+      MaterialApp(home: DebugPage(repository: repository)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('aps1-1.relay.n0.iroh.link'), findsWidgets);
+    expect(find.textContaining('未连接'), findsWidgets);
+  });
+
   testWidgets('debug page shows profile summary, logs and clears log', (
     tester,
   ) async {
     final repository = ProfileRepository(MemoryKeyValueStore());
     await repository.save(sampleProfile());
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async => null);
     final log = DebugLog.instance;
     log.clear();
     log.add(
@@ -132,13 +157,23 @@ void main() {
     expect(find.textContaining('ticket-debug'), findsWidgets);
     expect(find.text('测试连接'), findsOneWidget);
     expect(find.text('Iroh 连接'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.textContaining('OK  hello @ 192.168.1.20 12ms'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
     expect(find.textContaining('最近请求日志'), findsOneWidget);
     expect(
       find.textContaining('OK  hello @ 192.168.1.20 12ms'),
       findsOneWidget,
     );
 
-    await tester.ensureVisible(find.text('清空'));
+    await tester.scrollUntilVisible(
+      find.text('清空'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.text('清空'));
     await tester.pumpAndSettle();
