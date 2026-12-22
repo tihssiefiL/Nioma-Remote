@@ -44,10 +44,12 @@ class IrohBridge(private val context: Context) {
     private val connections = mutableMapOf<String, Connection>()
     private val tickets = mutableMapOf<String, String?>()
 
+    private val connectivity by lazy { context.getSystemService(ConnectivityManager::class.java) }
+
     init {
         IrohAndroid.installAndroidContext(context.applicationContext)
-        runCatching {
-            context.getSystemService(ConnectivityManager::class.java)?.registerNetworkCallback(
+        try {
+            connectivity?.registerNetworkCallback(
                 NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .build(),
@@ -55,12 +57,23 @@ class IrohBridge(private val context: Context) {
                     override fun onAvailable(network: Network) = notifyNetworkChange()
                 },
             )
+        } catch (error: Throwable) {
+            Log.w(TAG, "registerNetworkCallback failed: ${error.javaClass.simpleName}: ${error.message}")
         }
     }
 
-    /** 切网（Wi-Fi ↔ 蜂窝）后让 iroh 端点重建路径，避免旧连接僵死。 */
+    /**
+     * 切网（Wi-Fi ↔ 蜂窝）后让 iroh 端点重建路径，并立即丢弃旧连接：
+     * 不丢弃的话旧 QUIC 连接要等请求超时（25s）才触发重建，期间走死路或继续走中继。
+     */
     private fun notifyNetworkChange() {
-        worker.execute { runBlocking { runCatching { endpoint?.networkChange() } } }
+        worker.execute {
+            runBlocking {
+                runCatching { endpoint?.networkChange() }
+                connections.values.forEach { conn -> runCatching { conn.close(0L, "network-change".toByteArray()) } }
+                connections.clear()
+            }
+        }
     }
 
     fun handle(method: String, args: Map<String, Any?>, reply: (Any?) -> Unit, fail: (String, String) -> Unit) {
@@ -158,26 +171,26 @@ class IrohBridge(private val context: Context) {
             conn = connections[desktopId] ?: throw IllegalStateException("未连接桌面")
         }
         return try {
-            exchange(conn, path, data)
+            exchange(conn, path, data, FIRST_ATTEMPT_TIMEOUT_MS)
         } catch (first: Throwable) {
             // 连接可能已被对端关闭或网络切换失效：重建一次再试。
             runCatching { conn.close(0L, "retry".toByteArray()) }
             connections.remove(desktopId)
             connect(endpoint, desktopId, tickets[desktopId])
             val retry = connections[desktopId] ?: throw first
-            exchange(retry, path, data)
+            exchange(retry, path, data, REQUEST_TIMEOUT_MS)
         }
     }
 
-    private suspend fun exchange(conn: Connection, path: String, data: String?): String {
-        val stream = withTimeout(REQUEST_TIMEOUT_MS) { conn.openBi() }
+    private suspend fun exchange(conn: Connection, path: String, data: String?, timeoutMs: Long): String {
+        val stream = withTimeout(timeoutMs) { conn.openBi() }
         val message = "{\"path\":${JSONObject.quote(path)},\"data\":${data ?: "null"}}"
         val payload = message.toByteArray()
-        withTimeout(REQUEST_TIMEOUT_MS) {
+        withTimeout(timeoutMs) {
             stream.send().writeAll(payload)
             stream.send().finish()
         }
-        val reply = withTimeout(REQUEST_TIMEOUT_MS) { stream.recv().readToEnd(MAX_REPLY_BYTES) }
+        val reply = withTimeout(timeoutMs) { stream.recv().readToEnd(MAX_REPLY_BYTES) }
         return reply.decodeToString()
     }
 
@@ -245,6 +258,7 @@ class IrohBridge(private val context: Context) {
         private val ALPN = "nioma/remote/1".toByteArray()
         private const val MAX_REPLY_BYTES = 4_000_000u
         private const val CONNECT_TIMEOUT_MS = 25_000L
+        private const val FIRST_ATTEMPT_TIMEOUT_MS = 8_000L
         private const val REQUEST_TIMEOUT_MS = 25_000L
     }
 }
