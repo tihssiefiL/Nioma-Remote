@@ -1,10 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
-
-import 'package:crypto/crypto.dart' as crypto;
 
 import 'debug_log.dart';
+import 'iroh_net.dart';
 import 'models.dart';
 import 'signing.dart';
 
@@ -19,7 +17,7 @@ class RemoteApiException implements Exception {
   String toString() => message.isNotEmpty ? message : code;
 }
 
-/// 网络不可达、TLS 校验失败或超时：与桌面业务错误区分，UI 显示离线而不是「已接单」。
+/// 网络不可达或连接中断：与桌面业务错误区分，UI 显示离线而不是「已接单」。
 class RemoteTransportException implements Exception {
   final String message;
 
@@ -29,62 +27,42 @@ class RemoteTransportException implements Exception {
   String toString() => message;
 }
 
-/// 证书指纹：sha256(DER) 的 base64url（无填充），与桌面/Bridge 的证书指纹格式一致。
-String certificateFingerprint(List<int> der) {
-  final digest = crypto.sha256.convert(der);
-  return base64UrlEncode(digest.bytes).replaceAll('=', '');
-}
-
-/// 手机到桌面 Bridge 的窄 HTTP 客户端：
-/// - TLS 1.3 + 服务器证书固定（配对二维码里带来的指纹，不依赖系统 CA）；
-/// - 配对请求不带客户端证书；桌面确认后携带 Bridge 签发的设备证书做 mTLS；
-/// - 所有业务请求（/v1/rpc）按协议用设备 Ed25519 私钥对签名载荷签名。
+/// 手机到桌面的窄客户端：每条请求经 iroh 双向流发送 JSON，按协议用设备密钥签名。
 class RemoteApiClient {
-  final String baseUrl;
-  final String certFingerprint;
-  final String? clientCertPem;
-  final String? clientKeyPem;
+  /// 桌面 iroh EndpointId（hex）。
+  final String endpointId;
 
-  RemoteApiClient({
-    required this.baseUrl,
-    required this.certFingerprint,
-    this.clientCertPem,
-    this.clientKeyPem,
-  });
+  /// 配对二维码里的桌面 ticket（EndpointId + 直连/中继地址）。
+  final String? ticket;
 
-  HttpClient? _httpClient;
+  RemoteApiClient({required this.endpointId, this.ticket});
 
-  HttpClient get _client => _httpClient ??= _newHttpClient();
-
-  /// 关闭复用的连接（切换线路 / 释放会话时调用）。
-  void close() {
-    _httpClient?.close(force: true);
-    _httpClient = null;
+  /// 释放连接（释放会话时调用）。
+  void close({bool force = true}) {
+    unawaited(IrohNet.disconnect(endpointId));
   }
 
-  String get _base => baseUrl.replaceAll(RegExp(r'/+$'), '');
+  String get _hostLabel =>
+      endpointId.length <= 12 ? endpointId : endpointId.substring(0, 12);
 
-  HttpClient _newHttpClient() {
-    final hasClientCert =
-        clientCertPem != null && clientCertPem!.isNotEmpty && clientKeyPem != null && clientKeyPem!.isNotEmpty;
-    SecurityContext? context;
-    if (hasClientCert) {
-      context = SecurityContext(withTrustedRoots: false);
-      context.useCertificateChainBytes(utf8.encode(clientCertPem!));
-      context.usePrivateKeyBytes(utf8.encode(clientKeyPem!));
+  String _wirePath(String path) {
+    switch (path) {
+      case '/v1/rpc':
+        return '';
+      case '/v1/pair':
+        return '/pair';
+      case '/v1/pair/status':
+        return '/pair/status';
+      default:
+        return path;
     }
-    final client = HttpClient(context: context)
-      ..connectionTimeout = const Duration(seconds: 8);
-    client.badCertificateCallback = (cert, host, port) {
-      // 只信任配对二维码里固定的那张服务器证书指纹。
-      return certificateFingerprint(cert.der) == certFingerprint;
-    };
-    return client;
   }
 
   String _clipMessage(String message) {
     final singleLine = message.replaceAll(RegExp(r'\s+'), ' ').trim();
-    return singleLine.length <= 180 ? singleLine : '${singleLine.substring(0, 180)}…';
+    return singleLine.length <= 180
+        ? singleLine
+        : '${singleLine.substring(0, 180)}…';
   }
 
   Future<Map<String, dynamic>> _postEnvelope(
@@ -92,13 +70,11 @@ class RemoteApiClient {
     Map<String, dynamic> body, {
     Duration timeout = const Duration(seconds: 12),
   }) async {
-    final client = _client;
-    final uri = Uri.parse('$_base$path');
     final method = body['method'] is String ? body['method'] as String : null;
     final stopwatch = Stopwatch()..start();
     var recorded = false;
 
-    void record({required bool ok, int? status, String? code, String? message}) {
+    void record({required bool ok, String? code, String? message}) {
       if (recorded) return;
       recorded = true;
       // 配对轮询成功很频繁，不进入诊断日志；失败仍记录。
@@ -107,11 +83,11 @@ class RemoteApiClient {
       DebugLog.instance.add(
         DebugLogEntry(
           at: DateTime.now().millisecondsSinceEpoch,
-          host: uri.host,
-          path: uri.path,
+          host: _hostLabel,
+          path: path,
           method: method,
           ok: ok,
-          httpStatus: status,
+          httpStatus: null,
           code: code,
           message: message == null ? null : _clipMessage(message),
           durationMs: stopwatch.elapsedMilliseconds,
@@ -120,62 +96,41 @@ class RemoteApiClient {
     }
 
     try {
-      final request = await client.postUrl(uri).timeout(timeout);
-      request.headers.contentType = ContentType.json;
-      request.headers.set(HttpHeaders.acceptHeader, ContentType.json.mimeType);
-      request.add(utf8.encode(jsonEncode(body)));
-      final response = await request.close().timeout(timeout);
-      final text = await utf8.decodeStream(response).timeout(timeout);
-      Object? decoded;
-      try {
-        decoded = jsonDecode(text);
-      } catch (_) {
-        decoded = null;
-      }
-      if (decoded is! Map) {
-        final error = RemoteApiException(
-          'REMOTE_INVALID_RESPONSE',
-          '桌面返回了无法解析的响应（HTTP ${response.statusCode}）',
-          status: response.statusCode,
-        );
-        record(ok: false, status: response.statusCode, code: error.code, message: error.message);
-        throw error;
-      }
-      final envelope = Map<String, dynamic>.from(decoded);
+      await IrohNet.connect(endpointId, ticket).timeout(timeout);
+      final envelope = await IrohNet.request(
+        endpointId,
+        _wirePath(path),
+        jsonEncode(body),
+      ).timeout(timeout);
       if (envelope['ok'] != true) {
         final error = envelope['error'];
         final code = error is Map && error['code'] is String
             ? error['code'] as String
             : 'REMOTE_INVALID_RESPONSE';
-        final message = error is Map && error['message'] is String && (error['message'] as String).isNotEmpty
+        final message =
+            error is Map &&
+                error['message'] is String &&
+                (error['message'] as String).isNotEmpty
             ? error['message'] as String
-            : '远程请求失败（HTTP ${response.statusCode}）';
-        record(ok: false, status: response.statusCode, code: code, message: message);
-        throw RemoteApiException(code, message, status: response.statusCode);
+            : '远程请求失败';
+        record(ok: false, code: code, message: message);
+        throw RemoteApiException(code, message);
       }
-      record(ok: true, status: response.statusCode);
+      record(ok: true);
       return envelope;
     } on RemoteApiException {
       rethrow;
     } on TimeoutException {
-      const message = '连接桌面超时，请检查网络或 Tailscale';
+      const message = '连接桌面超时，请检查网络后重试';
       record(ok: false, code: 'TIMEOUT', message: message);
       throw const RemoteTransportException(message);
-    } on HandshakeException catch (error) {
-      final message = '与桌面的 TLS 校验失败（${error.message}）';
-      record(ok: false, code: 'TLS_HANDSHAKE', message: message);
-      throw RemoteTransportException(message);
-    } on TlsException catch (error) {
-      final message = '与桌面的 TLS 连接失败（${error.message}）';
-      record(ok: false, code: 'TLS', message: message);
-      throw RemoteTransportException(message);
-    } on SocketException catch (error) {
+    } on RemoteBridgeException catch (error) {
       final message = '无法连接桌面：${error.message}';
-      record(ok: false, code: 'SOCKET', message: message);
+      record(ok: false, code: 'BRIDGE', message: message);
       throw RemoteTransportException(message);
-    } on HttpException catch (error) {
-      final message = '连接桌面失败：${error.message}';
-      record(ok: false, code: 'HTTP', message: message);
+    } on FormatException catch (error) {
+      final message = '桌面返回了无法解析的响应：${error.message}';
+      record(ok: false, code: 'INVALID_RESPONSE', message: message);
       throw RemoteTransportException(message);
     } catch (error) {
       record(ok: false, code: 'UNEXPECTED', message: '$error');
@@ -183,14 +138,13 @@ class RemoteApiClient {
     }
   }
 
-  /// 配对请求：一次性配对码 + 新设备公钥签名 + 客户端 TLS 公钥（由 Bridge 截留，不转发给 Nioma）。
+  /// 配对请求：一次性配对码 + 设备公钥对 nonce 的签名。
   Future<Map<String, dynamic>> pair({
     required String sessionId,
     required String code,
     required String name,
     required String publicKey,
     required String signature,
-    required String tlsPublicKeyPem,
   }) async {
     final envelope = await _postEnvelope('/v1/pair', {
       'sessionId': sessionId,
@@ -198,13 +152,15 @@ class RemoteApiClient {
       'name': name,
       'publicKey': publicKey,
       'signature': signature,
-      'tlsPublicKeyPem': tlsPublicKeyPem,
     });
     return asJsonMap(envelope['result']);
   }
 
-  /// 轮询桌面确认结果；approved 时 result 里附带 Bridge 签发的设备客户端证书 PEM。
-  Future<PairStatus> pairStatus({required String sessionId, required String publicKey}) async {
+  /// 轮询桌面确认结果；approved 时 result 里附带桌面登记的设备信息。
+  Future<PairStatus> pairStatus({
+    required String sessionId,
+    required String publicKey,
+  }) async {
     final envelope = await _postEnvelope('/v1/pair/status', {
       'sessionId': sessionId,
       'publicKey': publicKey,

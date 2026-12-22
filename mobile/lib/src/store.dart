@@ -60,6 +60,17 @@ class ProfileRepository {
     await store.write(storageKey, encodeProfiles(next));
   }
 
+  Future<void> updateRoutes(DesktopProfile profile) async {
+    final list = [...await loadAll()];
+    final index = list.indexWhere((item) => item.id == profile.id && item.desktopFingerprint == profile.desktopFingerprint);
+    if (index < 0) return;
+    list[index] = list[index].copyWith(
+      endpoints: profile.endpoints,
+      selectedEndpointId: profile.selectedEndpointId,
+    );
+    await store.write(storageKey, encodeProfiles(list));
+  }
+
   Future<void> remove(String id) async {
     final list = await loadAll();
     await store.write(storageKey, encodeProfiles(list.where((item) => item.id != id).toList()));

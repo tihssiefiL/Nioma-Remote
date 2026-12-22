@@ -1,7 +1,6 @@
-import 'dart:convert';
 import 'dart:math';
 
-import 'package:cryptography/cryptography.dart';
+import 'iroh_net.dart';
 
 /* ---------------------- 与 JS 协议一致的稳定序列化 ---------------------- */
 
@@ -116,35 +115,17 @@ String randomHex(int bytes) {
 String newRequestId([String prefix = 'req']) =>
     '$prefix-${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}-${randomHex(8)}';
 
-/// 手机设备 Ed25519 身份：私钥只在手机安全存储；公钥在桌面设备表登记。
+/// 手机设备身份：私钥是 iroh Endpoint 密钥（由 Android Keystore 包裹后留在原生侧），
+/// 公钥即 iroh EndpointId；桌面用它登记设备并把对端 EndpointId 与公钥绑定校验。
 class DeviceIdentity {
-  final String seedB64;
   final String publicKeyB64;
 
-  const DeviceIdentity({required this.seedB64, required this.publicKeyB64});
+  const DeviceIdentity({required this.publicKeyB64});
 
-  /// 生成新的设备身份；返回的 seed 需存入安全存储。
-  static Future<DeviceIdentity> generate() async {
-    final algorithm = Ed25519();
-    final keyPair = await algorithm.newKeyPair();
-    final seed = await keyPair.extractPrivateKeyBytes();
-    final publicKey = await keyPair.extractPublicKey();
-    return DeviceIdentity(
-      seedB64: base64Encode(seed),
-      publicKeyB64: base64Encode(publicKey.bytes),
-    );
-  }
-
-  Future<SimpleKeyPair> _keyPair() async {
-    final algorithm = Ed25519();
-    return algorithm.newKeyPairFromSeed(base64Decode(seedB64));
-  }
+  /// 读取本机设备公钥（首次调用会初始化 iroh 端点）。
+  static Future<DeviceIdentity> load() async =>
+      DeviceIdentity(publicKeyB64: await IrohNet.publicKey());
 
   /// 对 UTF-8 文本签名，返回 base64（标准编码）。
-  Future<String> signBase64(String text) async {
-    final algorithm = Ed25519();
-    final keyPair = await _keyPair();
-    final signature = await algorithm.sign(utf8.encode(text), keyPair: keyPair);
-    return base64Encode(signature.bytes);
-  }
+  Future<String> signBase64(String text) => IrohNet.signBase64(text);
 }

@@ -1,3 +1,4 @@
+import 'src/notifications.dart';
 import 'package:flutter/material.dart';
 
 import 'src/pages/home_page.dart';
@@ -7,6 +8,7 @@ import 'src/theme.dart';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const NiomaRemoteApp());
+  listenForNotifications();
 }
 
 class NiomaRemoteApp extends StatelessWidget {

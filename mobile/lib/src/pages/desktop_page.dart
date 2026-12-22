@@ -1,21 +1,32 @@
+import 'dart:convert';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 
 import '../api_client.dart';
+import '../notifications.dart';
+import '../conversation.dart';
+import 'conversation_page.dart';
 import '../desktop_session.dart';
-import '../format.dart';
+
 import '../models.dart';
 import '../store.dart';
-import '../widgets/approval_card.dart';
+import '../iroh_net.dart';
+import '../widgets/interaction_cards.dart';
 import '../widgets/error_banner.dart';
-import '../widgets/status_chip.dart';
-import 'submit_task_page.dart';
+
+import 'new_conversation_page.dart';
 import 'task_detail_page.dart';
 
 class DesktopPage extends StatefulWidget {
-  const DesktopPage({super.key, required this.profile, required this.repository});
+  const DesktopPage({
+    super.key,
+    required this.profile,
+    required this.onSettings,
+    required this.repository,
+  });
 
+  final VoidCallback onSettings;
   final DesktopProfile profile;
   final ProfileRepository repository;
 
@@ -29,11 +40,12 @@ class _DesktopPageState extends State<DesktopPage>
   late DesktopProfile _profile;
   late DesktopSession _session;
 
+  ConversationList _chats = const ConversationList();
   List<WorkerTask> _tasks = const <WorkerTask>[];
-  List<RemoteApprovalEntry> _approvals = const <RemoteApprovalEntry>[];
+  List<RemoteInteractionEntry> _interactions = const <RemoteInteractionEntry>[];
   bool _loading = true;
   String? _error;
-  int? _lastUpdated;
+
   String? _projectFilter;
   Future<void>? _inflight;
   Timer? _timer;
@@ -43,10 +55,31 @@ class _DesktopPageState extends State<DesktopPage>
     super.initState();
     _profile = widget.profile;
     _session = DesktopSession(_profile);
-    _tabs = TabController(length: 2, vsync: this)..addListener(_onTabChanged);
+    _tabs = TabController(length: 3, vsync: this)..addListener(_onTabChanged);
     WidgetsBinding.instance.addObserver(this);
+    tappedNotification.addListener(_onTap);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onTap());
     _refresh();
     _startTimer();
+  }
+
+  void _onTap() {
+    if (!mounted) return;
+    final raw = tappedNotification.value;
+    if (raw == null) return;
+    tappedNotification.value = null;
+    final target = (jsonDecode(raw) as List).cast<String>();
+    if (target.first != _profile.id) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('请在设置中切换到收到通知的电脑')));
+      return;
+    }
+    if (target[1] == 'session') {
+      _openConversation(target.last);
+    } else {
+      _openTask(target.last);
+    }
   }
 
   void _onTabChanged() {
@@ -57,9 +90,6 @@ class _DesktopPageState extends State<DesktopPage>
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 3), (_) {
       if (!mounted) return;
-      // 被其他页面（新建任务 / 任务详情 / 设置等）覆盖时暂停轮询，避免打字时被打断。
-      final route = ModalRoute.of(context);
-      if (route != null && !route.isCurrent) return;
       _refresh();
     });
   }
@@ -70,7 +100,7 @@ class _DesktopPageState extends State<DesktopPage>
       _refresh();
       _startTimer();
     } else {
-      // 后台不轮询：首版只做前台轮询（不做推送 / 后台保活）。
+      // 后台检查交给系统调度。
       _timer?.cancel();
       _timer = null;
     }
@@ -79,6 +109,7 @@ class _DesktopPageState extends State<DesktopPage>
   @override
   void dispose() {
     _timer?.cancel();
+    tappedNotification.removeListener(_onTap);
     _session.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _tabs.removeListener(_onTabChanged);
@@ -98,30 +129,73 @@ class _DesktopPageState extends State<DesktopPage>
     try {
       final results = await Future.wait<dynamic>([
         _session.listProjects(),
-        _session.listTasks(),
-        _session.listApprovals(),
+        _session.listTasks(limit: 100),
+        _session.listInteractions(),
+        _session.conversations(),
+        _session.getProfileNames(),
       ]);
       if (!mounted) return;
       final projects = results[0] as List<RemoteProjectSummary>;
       final tasks = results[1] as List<WorkerTask>;
-      final approvals = results[2] as List<RemoteApprovalEntry>;
-      final projectsChanged = _projectsSignature(projects) != _projectsSignature(_profile.projects);
-      if (projectsChanged) {
-        final updated = _profile.copyWith(projects: projects);
-        await widget.repository.save(updated);
-        _profile = updated;
-        _session.dispose();
-        _session = DesktopSession(updated);
+      final interactions = results[2] as List<RemoteInteractionEntry>;
+      final chats = results[3] as ConversationList;
+      final names = results[4] as RemoteProfileNames?;
+      unawaited(
+        notifyUpdates(
+          widget.repository.store,
+          _profile.id,
+          tasks,
+          interactions,
+          chats,
+          foreground: true, // 前台列表已实时刷新，不弹系统通知
+        ).catchError((Object e) {
+          debugPrint('通知检查失败：$e');
+        }),
+      );
+      final projectsChanged =
+          _projectsSignature(projects) != _projectsSignature(_profile.projects);
+      var nextProfile = _profile;
+      var profileDirty = false;
+      final latestRoutes = _session.profile;
+      if (!identical(nextProfile.endpoints, latestRoutes.endpoints) ||
+          nextProfile.selectedEndpointId != latestRoutes.selectedEndpointId) {
+        nextProfile = nextProfile.copyWith(
+          endpoints: latestRoutes.endpoints,
+          selectedEndpointId: latestRoutes.selectedEndpointId,
+        );
+        profileDirty = true;
       }
-      if (_projectFilter != null && !projects.any((project) => project.id == _projectFilter)) {
+      if (projectsChanged) {
+        nextProfile = nextProfile.copyWith(projects: projects);
+        profileDirty = true;
+      }
+      if (names != null &&
+          (names.desktopName != nextProfile.label ||
+              names.deviceName != nextProfile.deviceName)) {
+        nextProfile = nextProfile.copyWith(
+          label: names.desktopName,
+          deviceName: names.deviceName,
+        );
+        profileDirty = true;
+      }
+      if (profileDirty) {
+        _profile = nextProfile;
+        unawaited(
+          widget.repository.save(nextProfile).catchError((Object e) {
+            debugPrint('保存档案失败：$e');
+          }),
+        );
+      }
+      if (_projectFilter != null &&
+          !projects.any((project) => project.id == _projectFilter)) {
         _projectFilter = null;
       }
       setState(() {
+        _chats = chats;
         _tasks = tasks;
-        _approvals = approvals;
+        _interactions = interactions;
         _loading = false;
         _error = null;
-        _lastUpdated = DateTime.now().millisecondsSinceEpoch;
       });
     } on RemoteApiException catch (error) {
       _setOffline(error.message);
@@ -143,82 +217,62 @@ class _DesktopPageState extends State<DesktopPage>
   String _projectsSignature(List<RemoteProjectSummary> projects) =>
       projects.map((project) => '${project.id}:${project.name}').join('|');
 
-  Future<void> _chooseEndpoint() async {
-    final endpoints = _profile.endpoints;
-    if (endpoints.length <= 1) return;
-    final chosen = await showModalBottomSheet<BridgeEndpoint>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            const ListTile(title: Text('选择连接线路'), dense: true),
-            for (final endpoint in endpoints)
-              ListTile(
-                leading: Icon(
-                  endpoint.url == _profile.selectedEndpointUrl
-                      ? Icons.radio_button_checked
-                      : Icons.radio_button_unchecked,
-                ),
-                title: Text(endpoint.kindLabel),
-                subtitle: Text(endpoint.url, style: const TextStyle(fontSize: 12)),
-                onTap: () => Navigator.of(ctx).pop(endpoint),
-              ),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
-              child: Text(
-                '首版手动选择线路，不会自动从局域网切到 Tailscale 或反向切换。',
-                style: TextStyle(fontSize: 12),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (chosen == null || chosen.url == _profile.selectedEndpointUrl) return;
-    final updated = _profile.copyWith(selectedEndpointUrl: chosen.url);
-    await widget.repository.save(updated);
-    if (!mounted) return;
-    _session.dispose();
-    setState(() {
-      _profile = updated;
-      _session = DesktopSession(updated);
-      _error = null;
-    });
-    await _refresh();
-  }
-
-  Future<void> _decide(RemoteApprovalEntry entry, String decision) async {
+  Future<void> _respond(
+    RemoteInteractionEntry entry, {
+    String? decision,
+    List<List<String>>? answers,
+    String? feedback,
+  }) async {
     try {
-      final result = await _session.decideApproval(interactionId: entry.id, decision: decision);
+      final result = await _session.respondInteraction(
+        interactionId: entry.id,
+        kind: entry.kind,
+        // 对话里的交互需绑定会话（校验仍属于当前活动运行）；任务交互不带会话。
+        sessionId: entry.taskId == null ? entry.sessionId : null,
+        decision: decision,
+        answers: answers,
+        feedback: feedback,
+      );
       if (!mounted) return;
-      final message = result.accepted
-          ? (decision == 'approve' ? '已在桌面批准：${entry.ruleTitle}' : '已在桌面拒绝：${entry.ruleTitle}')
-          : result.reason == 'other_device'
-              ? '该任务由其他设备提交，不能代为审批'
-              : '审批项已失效或已由另一端处理，已刷新状态';
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      final message = !result.accepted
+          ? '交互项已失效或已由另一端处理，已刷新状态'
+          : entry.isAskUser
+          ? '已提交回答'
+          : entry.isPlan
+          ? (decision == 'approve' ? '已批准执行方案' : '已反馈调整意见')
+          : (decision == 'approve'
+                ? '已在桌面批准：${entry.ruleTitle}'
+                : '已在桌面拒绝：${entry.ruleTitle}');
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
     } finally {
       await _refresh();
     }
   }
 
-  Future<void> _openSubmit() async {
-    final created = await Navigator.of(context).push<WorkerTask>(
+  Future<void> _openConversation(String id) async {
+    await Navigator.push(
+      context,
       MaterialPageRoute(
-        builder: (_) => SubmitTaskPage(session: _session, profile: _profile),
+        builder: (_) => ConversationPage(session: _session, id: id),
       ),
     );
-    if (!mounted) return;
-    // 即便在成功页点了「返回任务列表」，也刷新一次任务与待审批（桌面可能已经建好任务）。
-    await _refresh();
-    if (created != null && mounted) await _openTask(created.id);
+    if (mounted) await _refresh();
   }
 
   Future<void> _openTask(String taskId) async {
     await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => TaskDetailPage(session: _session, profile: _profile, taskId: taskId),
+        builder: (_) => TaskDetailPage(
+          session: _session,
+          profile: _profile,
+          taskId: taskId,
+          conversationId: _chats.items
+              .where((c) => c.workerTaskId == taskId)
+              .firstOrNull
+              ?.id,
+        ),
       ),
     );
     if (mounted) await _refresh();
@@ -226,171 +280,108 @@ class _DesktopPageState extends State<DesktopPage>
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final path = IrohNet.pathLabel(_profile.selectedEndpoint?.endpointId ?? '');
     return Scaffold(
       appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(_profile.label, overflow: TextOverflow.ellipsis),
-            Text(
-              '设备：${_profile.deviceName}',
-              style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+        leading: Builder(
+          builder: (ctx) => IconButton(
+            tooltip: '历史对话',
+            onPressed: () => Scaffold.of(ctx).openDrawer(),
+            icon: Badge(
+              isLabelVisible: _interactions.isNotEmpty,
+              child: const Icon(Icons.menu_rounded),
             ),
-          ],
+          ),
         ),
+        title: const Text('Nioma'),
         actions: [
-          IconButton(tooltip: '刷新', onPressed: _refresh, icon: const Icon(Icons.refresh)),
+          IconButton(
+            tooltip: '设置',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: widget.onSettings,
+          ),
         ],
-        bottom: TabBar(
-          controller: _tabs,
-          tabs: [
-            const Tab(text: '任务'),
-            Tab(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text('待审批'),
-                  if (_approvals.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 5),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-                        decoration: BoxDecoration(
-                          color: scheme.error,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          '${_approvals.length}',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: scheme.onError,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
+      ),
+      drawer: Drawer(
+        child: SafeArea(
+          child: Column(
+            children: [
+              ListTile(
+                leading: const Icon(Icons.computer_outlined),
+                title: Text(_profile.label),
+                subtitle: Text('线路：$path'),
+                trailing: IconButton(
+                  tooltip: '刷新',
+                  onPressed: _refresh,
+                  icon: const Icon(Icons.refresh),
+                ),
+              ),
+              TabBar(
+                controller: _tabs,
+                tabs: [
+                  const Tab(text: '对话'),
+                  const Tab(text: '任务'),
+                  Tab(
+                    text: _interactions.isEmpty
+                        ? '待处理'
+                        : '待处理 ${_interactions.length}',
+                  ),
                 ],
               ),
-            ),
-          ],
-        ),
-      ),
-      floatingActionButton: _tabs.index == 0
-          ? FloatingActionButton.extended(
-              onPressed: _openSubmit,
-              icon: const Icon(Icons.add),
-              label: const Text('新建任务'),
-            )
-          : null,
-      body: Column(
-        children: [
-          _statusBar(context),
-          Expanded(
-            child: TabBarView(
-              controller: _tabs,
-              children: [
-                _buildTasksTab(context),
-                _buildApprovalsTab(context),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _statusBar(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final endpoint = _profile.selectedEndpoint;
-    final online = _error == null;
-    final dark = theme.brightness == Brightness.dark;
-    final onlineColor = dark ? const Color(0xFF7BD88F) : const Color(0xFF2E7D32);
-    final color = online ? onlineColor : scheme.error;
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
-      color: online ? scheme.surfaceContainerLow : scheme.errorContainer.withValues(alpha: 0.5),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-              ),
-              const SizedBox(width: 6),
-              Text(
-                online ? '在线' : '离线',
-                style: theme.textTheme.labelMedium?.copyWith(
-                  color: color,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(width: 8),
               Expanded(
-                child: Text(
-                  online
-                      ? '桌面状态为准 · 上次同步 ${formatClock(_lastUpdated ?? 0)}'
-                      : (_error ?? '无法连接桌面'),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: online ? scheme.onSurfaceVariant : scheme.onErrorContainer,
-                  ),
-                ),
-              ),
-              if (!online)
-                TextButton(
-                  onPressed: _refresh,
-                  style: TextButton.styleFrom(
-                    foregroundColor: scheme.onErrorContainer,
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  child: const Text('重试'),
-                ),
-            ],
-          ),
-          if (endpoint != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: InkWell(
-                onTap: _profile.endpoints.length > 1 ? _chooseEndpoint : null,
-                child: Row(
+                child: TabBarView(
+                  controller: _tabs,
                   children: [
-                    Icon(Icons.lan_outlined, size: 14, color: scheme.onSurfaceVariant),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        '线路：${endpoint.kindLabel} · ${endpoint.url}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall
-                            ?.copyWith(color: scheme.onSurfaceVariant),
-                      ),
-                    ),
-                    if (_profile.endpoints.length > 1)
-                      Icon(Icons.expand_more, size: 16, color: scheme.onSurfaceVariant),
+                    _buildChatsTab(context),
+                    _buildTasksTab(context),
+                    _buildInteractionsTab(context),
                   ],
                 ),
               ),
+              const Divider(),
+              ListTile(
+                leading: const Icon(Icons.settings_outlined),
+                title: const Text('设置'),
+                onTap: () {
+                  Navigator.pop(context);
+                  widget.onSettings();
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+      body: SafeArea(
+        child: Column(
+          children: [
+            if (_loading) const LinearProgressIndicator(),
+            if (_error != null)
+              ErrorBanner(message: _error!, onRetry: _refresh),
+            Expanded(
+              child: NewConversationPage(
+                session: _session,
+                profile: _profile,
+                loading: _loading || _error != null,
+                onCreated: _openConversation,
+              ),
             ),
-        ],
+          ],
+        ),
       ),
     );
   }
 
-  Widget _buildTasksTab(BuildContext context) {
-    if (_loading && _tasks.isEmpty && _error == null) {
+  Widget _buildChatsTab(BuildContext context) {
+    if (_loading && _chats.items.isEmpty && _error == null) {
       return const Center(child: CircularProgressIndicator());
     }
-    final filtered = _projectFilter == null
-        ? _tasks
-        : _tasks.where((task) => task.projectId == _projectFilter).toList(growable: false);
+    final chats = _chats.items
+        .where(
+          (c) =>
+              (_projectFilter == null || c.projectId == _projectFilter) &&
+              c.workerTaskId == null,
+        )
+        .toList();
     return RefreshIndicator(
       onRefresh: _refresh,
       child: ListView(
@@ -398,33 +389,43 @@ class _DesktopPageState extends State<DesktopPage>
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 96),
         children: [
           if (_profile.projects.isNotEmpty) _projectFilterRow(context),
-          if (filtered.isEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 48, 16, 16),
-              child: Column(
-                children: [
-                  Icon(Icons.task_alt, size: 48, color: Theme.of(context).colorScheme.outline),
-                  const SizedBox(height: 10),
-                  Text(
-                    _projectFilter == null
-                        ? '还没有任务'
-                        : '这个项目还没有任务',
-                    style: Theme.of(context).textTheme.titleSmall,
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '点右下角「新建任务」可提交只读或写 Worker 任务；外部接管（MCP）提交的任务也会出现在这里。',
-                    textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                          height: 1.4,
-                        ),
-                  ),
-                ],
+          for (final c in chats)
+            ListTile(
+              title: Text(c.title, overflow: TextOverflow.ellipsis),
+              subtitle: Text(
+                '${_profile.projectName(c.projectId)} · ${c.pendingInteractionId != null
+                    ? "等待电脑确认"
+                    : c.running
+                    ? "正在回复"
+                    : "项目对话"}',
+                overflow: TextOverflow.ellipsis,
               ),
-            )
-          else
-            for (final task in filtered) _taskCard(context, task),
+              onTap: () {
+                Navigator.pop(context);
+                _openConversation(c.id);
+              },
+            ),
+          if (chats.isEmpty) const Center(child: Text('还没有对话')),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTasksTab(BuildContext context) {
+    final filtered = _projectFilter == null
+        ? _tasks
+        : _tasks
+              .where((task) => task.projectId == _projectFilter)
+              .toList(growable: false);
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(12),
+        children: [
+          if (_profile.projects.isNotEmpty) _projectFilterRow(context),
+          if (filtered.isEmpty) const Center(child: Text('还没有任务')),
+          for (final task in filtered) _taskCard(context, task),
         ],
       ),
     );
@@ -451,7 +452,8 @@ class _DesktopPageState extends State<DesktopPage>
                 child: ChoiceChip(
                   label: Text(project.name),
                   selected: _projectFilter == project.id,
-                  onSelected: (_) => setState(() => _projectFilter = project.id),
+                  onSelected: (_) =>
+                      setState(() => _projectFilter = project.id),
                 ),
               ),
           ],
@@ -460,110 +462,21 @@ class _DesktopPageState extends State<DesktopPage>
     );
   }
 
-  Widget _taskCard(BuildContext context, WorkerTask task) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final statusColor = taskStatusColor(context, task.status);
-    final awaiting = task.awaitingApproval;
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: () => _openTask(task.id),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  StatusChip(label: task.statusLabel, color: statusColor),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      task.input.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  Icon(Icons.chevron_right, color: scheme.outline),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Icon(Icons.folder_outlined, size: 14, color: scheme.onSurfaceVariant),
-                  const SizedBox(width: 4),
-                  Expanded(
-                    child: Text(
-                      _profile.projectName(task.projectId),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                    ),
-                  ),
-                  Text(
-                    task.input.mode == 'readonly' ? '只读' : '写任务',
-                    style: theme.textTheme.labelSmall?.copyWith(color: scheme.outline),
-                  ),
-                ],
-              ),
-              if (task.status == 'waiting_approval')
-                Container(
-                  margin: const EdgeInsets.only(top: 8),
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                  decoration: BoxDecoration(
-                    color: statusColor.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.hourglass_top, size: 15, color: statusColor),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          '待审批：${awaiting?.ruleTitle ?? awaiting?.tool ?? '需要桌面确认'}',
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: statusColor,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              if (task.error != null && task.isTerminal)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(
-                    task.error!,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
-                  ),
-                ),
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text(
-                  '创建 ${formatDateTime(task.createdAt)}'
-                  '${task.result != null ? ' · 用时 ${formatDuration(task.result!.durationSeconds)}' : ''}',
-                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.outline),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
+  Widget _taskCard(BuildContext context, WorkerTask task) => ListTile(
+    title: Text(task.input.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+    subtitle: Text(
+      '${_profile.projectName(task.projectId)} · ${task.statusLabel}',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    ),
+    onTap: () {
+      Navigator.pop(context);
+      _openTask(task.id);
+    },
+  );
 
-  Widget _buildApprovalsTab(BuildContext context) {
-    if (_loading && _approvals.isEmpty && _error == null) {
+  Widget _buildInteractionsTab(BuildContext context) {
+    if (_loading && _interactions.isEmpty && _error == null) {
       return const Center(child: CircularProgressIndicator());
     }
     final theme = Theme.of(context);
@@ -574,20 +487,25 @@ class _DesktopPageState extends State<DesktopPage>
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
         children: [
           const InfoBanner(
-            message: '待审批项以桌面为准：普通风险单次确认可批；高危与越界写入需长按 1.5 秒再确认；策略禁止项没有批准入口。',
+            message:
+                '待处理项以桌面为准：审批、提问和执行方案都可以在这里回应；高危与越界写入需长按 1.5 秒再确认；策略禁止项没有批准入口。',
             icon: Icons.verified_user_outlined,
           ),
-          if (_approvals.isEmpty)
+          if (_interactions.isEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 48, 16, 16),
               child: Column(
                 children: [
-                  Icon(Icons.verified_outlined, size: 48, color: theme.colorScheme.outline),
+                  Icon(
+                    Icons.verified_outlined,
+                    size: 48,
+                    color: theme.colorScheme.outline,
+                  ),
                   const SizedBox(height: 10),
-                  Text('当前没有待审批项', style: theme.textTheme.titleSmall),
+                  Text('当前没有待处理项', style: theme.textTheme.titleSmall),
                   const SizedBox(height: 6),
                   Text(
-                    'Worker 任务停在等待审批时，会出现在这里；也可以到任务详情里查看。',
+                    '电脑上的审批、提问或执行方案等待处理时，会出现在这里；对话里的确认项也会显示在对话中。',
                     textAlign: TextAlign.center,
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
@@ -598,11 +516,16 @@ class _DesktopPageState extends State<DesktopPage>
               ),
             )
           else
-            for (final entry in _approvals)
-              ApprovalCard(
+            for (final entry in _interactions)
+              InteractionCard(
                 key: ValueKey(entry.id),
                 entry: entry,
-                onDecide: (decision) => _decide(entry, decision),
+                onRespond: (decision, {answers, feedback}) => _respond(
+                  entry,
+                  decision: decision.isEmpty ? null : decision,
+                  answers: answers,
+                  feedback: feedback,
+                ),
               ),
         ],
       ),

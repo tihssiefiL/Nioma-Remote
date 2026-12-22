@@ -1,8 +1,7 @@
 import 'dart:convert';
 
-import 'package:cryptography/cryptography.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:nioma_remote/src/identity.dart';
 import 'package:nioma_remote/src/models.dart';
 import 'package:nioma_remote/src/signing.dart';
 import 'package:nioma_remote/src/store.dart';
@@ -44,16 +43,20 @@ void main() {
       expect(payload, expected);
     });
 
-    test('matches the TypeScript protocol implementation (approvals/decide)', () {
+    test('matches the TypeScript protocol implementation (interactions/respond)', () {
       expect(
         remoteSigningPayload(
           requestId: 'req-2',
           deviceId: 'rd-abc',
-          method: 'approvals/decide',
-          params: {'interactionId': 'int-1', 'decision': 'approve'},
+          method: 'interactions/respond',
+          params: {
+            'interactionId': 'int-1',
+            'kind': 'approval',
+            'decision': 'approve',
+          },
           issuedAt: 1766200000456,
         ),
-        r'{"deviceId":"rd-abc","issuedAt":1766200000456,"method":"approvals/decide","params":{"decision":"approve","interactionId":"int-1"},"requestId":"req-2"}',
+        r'{"deviceId":"rd-abc","issuedAt":1766200000456,"method":"interactions/respond","params":{"decision":"approve","interactionId":"int-1","kind":"approval"},"requestId":"req-2"}',
       );
     });
 
@@ -74,45 +77,36 @@ void main() {
     });
   });
 
-  group('Ed25519 device identity', () {
-    test('signs the canonical payload exactly like Node crypto', () async {
-      final seed = List<int>.generate(32, (index) => index);
-      final identity = DeviceIdentity(
-        seedB64: base64Encode(seed),
-        publicKeyB64: 'A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=',
-      );
+  group('iroh device identity', () {
+    const channel = MethodChannel('com.nioma.remote/iroh');
+
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    test('signs the canonical payload through the native iroh bridge', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            calls.add(call);
+            if (call.method == 'publicKey') {
+              return base64Encode(List<int>.filled(32, 7));
+            }
+            if (call.method == 'sign') return 'c2lnbmF0dXJl';
+            return null;
+          });
+      final identity = await DeviceIdentity.load();
+      expect(base64Decode(identity.publicKeyB64), hasLength(32));
       const payload =
           r'{"deviceId":"rd-abc","issuedAt":1766200000000,"method":"hello","params":null,"requestId":"req-1"}';
+      expect(await identity.signBase64(payload), 'c2lnbmF0dXJl');
+      expect(calls.last.method, 'sign');
       expect(
-        await identity.signBase64(payload),
-        'L4KdvnqnNdBCLTMC8AH8RW7CItF3us7Tzlz/WVdvaSn/iBTm1M1eBQbHTHTJXASP6Xm9YibQayt+W+wNPfygCg==',
+        calls.last.arguments['payload'],
+        base64Encode(utf8.encode(payload)),
       );
-    });
-
-    test('generates a key pair whose signatures verify', () async {
-      final identity = await DeviceIdentity.generate();
-      expect(base64Decode(identity.seedB64), hasLength(32));
-      expect(base64Decode(identity.publicKeyB64), hasLength(32));
-      const text = 'hello 中文 payload';
-      final signatureB64 = await identity.signBase64(text);
-      final verified = await Ed25519().verify(
-        utf8.encode(text),
-        signature: Signature(
-          base64Decode(signatureB64),
-          publicKey: SimplePublicKey(base64Decode(identity.publicKeyB64), type: KeyPairType.ed25519),
-        ),
-      );
-      expect(verified, isTrue);
-    });
-  });
-
-  group('TLS key material', () {
-    test('generates ECDSA P-256 PEM key pair for client certificate enrollment', () {
-      final tls = generateTlsKeyMaterial();
-      expect(tls.publicKeyPem, contains('BEGIN PUBLIC KEY'));
-      expect(tls.publicKeyPem, contains('END PUBLIC KEY'));
-      expect(tls.privateKeyPem, contains('PRIVATE KEY'));
-      expect(tls.privateKeyPem, contains('END PRIVATE KEY'));
     });
   });
 
@@ -127,18 +121,19 @@ void main() {
         'nonce': 'nonce-1',
         'expiresAt': expiresAt,
         'endpoints': [
-          {'kind': 'lan', 'url': 'https://192.168.1.20:17892', 'certFingerprint': 'cert-fp'},
-          {'kind': 'weird', 'url': 'https://x:1', 'certFingerprint': 'bad'},
-          {'kind': 'lan', 'url': 'http://insecure:17892', 'certFingerprint': 'bad'},
-          {'kind': 'tailscale', 'url': 'https://100.101.102.103:17892', 'certFingerprint': 'cert-fp'},
+          {'kind': 'iroh', 'endpointId': 'a' * 64, 'ticket': 'ticket-1'},
+          {'kind': 'weird', 'endpointId': 'b' * 64, 'ticket': 't'},
+          {'kind': 'lan', 'url': 'https://192.168.1.20:17892', 'certFingerprint': 'fp'},
+          {'kind': 'iroh', 'endpointId': 'c' * 64, 'ticket': ''},
         ],
       });
       final qr = PairingQr.parse(payload)!;
       expect(qr.sessionId, 'rp-1');
       expect(qr.desktopFingerprint, 'desktop-fp');
-      expect(qr.endpoints, hasLength(2));
-      expect(qr.endpoints.first.kindLabel, '局域网');
-      expect(qr.endpoints.last.kindLabel, 'Tailscale');
+      expect(qr.endpoints, hasLength(1));
+      expect(qr.endpoints.single.kindLabel, 'Iroh');
+      expect(qr.endpoints.single.endpointId, 'a' * 64);
+      expect(qr.endpoints.single.ticket, 'ticket-1');
       expect(qr.expired, isFalse);
       expect(PairingQr.parse('not json'), isNull);
       expect(PairingQr.parse('{"v":2}'), isNull);
@@ -161,14 +156,14 @@ void main() {
         'device': {
           'id': 'rd-1',
           'name': 'Pixel',
+          // 旧版桌面可能附带项目/权限字段：新客户端忽略，配对即共享全部项目。
           'projectIds': ['p1'],
-          'permissions': ['view', 'approve', 'approveHighRisk'],
+          'permissions': ['view', 'approve'],
         },
-        'clientCertPem': 'PEM',
       });
       expect(approved.isApproved, isTrue);
       expect(approved.device?.id, 'rd-1');
-      expect(approved.clientCertPem, 'PEM');
+      expect(approved.device?.name, 'Pixel');
       expect(PairStatus.fromResult({'status': 'pending'}).isPending, isTrue);
 
       final task = WorkerTask.fromJson({
@@ -203,8 +198,11 @@ void main() {
       expect(task.result?.verification.single.name, 'test');
       expect(task.result?.outputTokens, 20);
 
-      final entry = RemoteApprovalEntry.fromJson({
+      final entry = RemoteInteractionEntry.fromJson({
         'id': 'int-1',
+        'kind': 'approval',
+        'sessionId': 's-1',
+        'runId': 'run-1',
         'ruleId': 'sudo',
         'ruleTitle': '管理员权限命令',
         'command': 'sudo rm -rf /tmp/x',
@@ -221,18 +219,64 @@ void main() {
         'preview': ['将删除 /tmp/x'],
         'expiresAt': 999,
       });
+      expect(entry.isApproval, isTrue);
       expect(entry.riskLabel, '高危');
       expect(entry.requiresLongPress, isTrue);
       expect(entry.command, 'sudo rm -rf /tmp/x');
 
-      final decided = RemoteApprovalDecideResult.fromJson({
+      final ask = RemoteInteractionEntry.fromJson({
+        'id': 'int-q',
+        'kind': 'ask_user',
+        'sessionId': 's-1',
+        'runId': 'run-1',
+        'projectId': 'p1',
+        'expiresAt': 999,
+        'questions': [
+          {
+            'id': 'q1',
+            'header': '框架',
+            'question': '用哪个框架？',
+            'options': [
+              {'label': 'Vue'},
+              {'label': 'React', 'description': '推荐'},
+            ],
+            'multiple': false,
+            'allowCustom': true,
+          },
+        ],
+      });
+      expect(ask.isAskUser, isTrue);
+      expect(ask.questions.single.options.map((o) => o.label), ['Vue', 'React']);
+      expect(ask.questions.single.allowCustom, isTrue);
+
+      final plan = RemoteInteractionEntry.fromJson({
+        'id': 'int-p',
+        'kind': 'plan',
+        'sessionId': 's-1',
+        'runId': 'run-1',
+        'projectId': 'p1',
+        'expiresAt': 999,
+        'goal': '给设置页加开关',
+        'steps': ['读结构', '加开关'],
+        'scope': ['src/settings.tsx'],
+        'verification': ['bun run test'],
+        'risks': ['改错保存逻辑'],
+      });
+      expect(plan.isPlan, isTrue);
+      expect(plan.goal, '给设置页加开关');
+      expect(plan.steps, ['读结构', '加开关']);
+      expect(plan.risks, ['改错保存逻辑']);
+
+      final decided = RemoteInteractionRespondResult.fromJson({
         'interactionId': 'int-1',
+        'kind': 'approval',
         'decision': 'approve',
         'accepted': true,
         'taskId': 'wt-1',
         'taskStatus': 'running',
       });
       expect(decided.accepted, isTrue);
+      expect(decided.decision, 'approve');
       expect(decided.taskStatus, 'running');
     });
   });
@@ -271,22 +315,18 @@ void main() {
   });
 
   group('profile repository', () {
-    DesktopProfile sample() => const DesktopProfile(
+    DesktopProfile sample() => DesktopProfile(
           id: 'rd-1',
           label: '电脑 desktop',
           desktopFingerprint: 'desktop-fp',
           deviceName: 'Pixel',
-          identitySeedB64: 'seed',
           publicKeyB64: 'pub',
-          tlsPrivateKeyPem: 'tls-key',
-          clientCertPem: 'tls-cert',
           endpoints: [
-            BridgeEndpoint(kind: 'lan', url: 'https://192.168.1.20:17892', certFingerprint: 'fp'),
-            BridgeEndpoint(kind: 'tailscale', url: 'https://100.1.2.3:17892', certFingerprint: 'fp'),
+            BridgeEndpoint(kind: 'iroh', endpointId: 'a' * 64, ticket: 'ticket-a'),
+            BridgeEndpoint(kind: 'iroh', endpointId: 'b' * 64, ticket: 'ticket-b'),
           ],
-          selectedEndpointUrl: 'https://192.168.1.20:17892',
+          selectedEndpointId: 'a' * 64,
           projects: [RemoteProjectSummary(id: 'p1', name: '项目一')],
-          permissions: ['view', 'approve'],
           pairedAt: 123,
         );
 
@@ -297,16 +337,16 @@ void main() {
       final loaded = await repo.loadAll();
       expect(loaded, hasLength(1));
       expect(loaded.single.label, '电脑 desktop');
-      expect(loaded.single.baseUrl, 'https://192.168.1.20:17892');
-      expect(loaded.single.certFingerprint, 'fp');
+      expect(loaded.single.selectedEndpoint?.endpointId, 'a' * 64);
+      expect(loaded.single.selectedEndpoint?.ticket, 'ticket-a');
       expect(loaded.single.projectName('p1'), '项目一');
       expect(loaded.single.endpoints, hasLength(2));
 
       // 更新同 id 档案不会重复
-      await repo.save(loaded.single.copyWith(selectedEndpointUrl: 'https://100.1.2.3:17892'));
+      await repo.save(loaded.single.copyWith(selectedEndpointId: 'b' * 64));
       final updated = await repo.loadAll();
       expect(updated, hasLength(1));
-      expect(updated.single.baseUrl, 'https://100.1.2.3:17892');
+      expect(updated.single.selectedEndpoint?.endpointId, 'b' * 64);
 
       await repo.remove('rd-1');
       expect(await repo.loadAll(), isEmpty);
