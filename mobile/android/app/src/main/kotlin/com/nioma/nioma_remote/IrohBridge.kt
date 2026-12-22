@@ -82,8 +82,9 @@ class IrohBridge(private val context: Context) {
                 val value = runBlocking { dispatch(method, args) }
                 main.post { reply(value) }
             } catch (error: Throwable) {
-                Log.w(TAG, "$method failed: ${error.javaClass.simpleName}: ${error.message}")
-                main.post { fail("IROH_ERROR", error.message ?: error.javaClass.simpleName) }
+                Log.w(TAG, "$method failed", error)
+                val detail = "${error.javaClass.simpleName}: ${error.message ?: error.javaClass.name}"
+                main.post { fail("IROH_ERROR", detail) }
             }
         }
     }

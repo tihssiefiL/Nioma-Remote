@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../api_client.dart';
+import '../debug_log.dart';
 import '../device_name.dart';
 import '../format.dart';
 import '../models.dart';
@@ -246,7 +247,20 @@ class _PairPageState extends State<PairPage> {
     } on RemoteTransportException catch (error) {
       _fail('配对失败：${error.message}');
     } catch (error) {
-      _fail('配对失败：$error');
+      final detail = '${error.runtimeType}: $error';
+      DebugLog.instance.add(
+        DebugLogEntry(
+          at: DateTime.now().millisecondsSinceEpoch,
+          host: qr.desktopFingerprint,
+          path: '/v1/pair',
+          method: 'pair',
+          ok: false,
+          durationMs: 0,
+          code: 'PAIR_FAILED',
+          message: detail,
+        ),
+      );
+      _fail('配对失败：$detail');
     }
   }
 
