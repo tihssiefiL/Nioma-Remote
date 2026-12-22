@@ -1,6 +1,10 @@
 package com.nioma.nioma_remote
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
@@ -42,6 +46,21 @@ class IrohBridge(private val context: Context) {
 
     init {
         IrohAndroid.installAndroidContext(context.applicationContext)
+        runCatching {
+            context.getSystemService(ConnectivityManager::class.java)?.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(),
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) = notifyNetworkChange()
+                },
+            )
+        }
+    }
+
+    /** 切网（Wi-Fi ↔ 蜂窝）后让 iroh 端点重建路径，避免旧连接僵死。 */
+    private fun notifyNetworkChange() {
+        worker.execute { runBlocking { runCatching { endpoint?.networkChange() } } }
     }
 
     fun handle(method: String, args: Map<String, Any?>, reply: (Any?) -> Unit, fail: (String, String) -> Unit) {
