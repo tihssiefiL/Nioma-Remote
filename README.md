@@ -11,7 +11,7 @@
 
 ## 运行结构
 
-- 桌面端在 Nioma 仓库（不在本仓库）：Electron 主进程通过 `@number0/iroh` 启动内嵌端点，`RemoteService` 校验设备签名后执行授权操作；没有独立进程、回环 HTTP 服务、Bridge Token 或心跳。
+- 桌面端在 [Nioma 仓库](https://github.com/tihssiefiL/Nioma)（不在本仓库）：Electron 主进程通过 `@number0/iroh` 启动内嵌端点，`RemoteService` 校验设备签名后执行授权操作；没有独立进程、回环 HTTP 服务、Bridge Token 或心跳。
 - 手机端（本仓库 `mobile/`）：本地插件 `plugins/nioma_iroh`（依赖 `computer.iroh:iroh-android:2.0.0`）经 MethodChannel 暴露 `IrohNet`：设备公钥就是本机 iroh EndpointId（32 字节 Ed25519 公钥），私钥由 Android Keystore 的 AES-GCM 密钥包裹后留在原生侧，不与 Dart 进程共享；每条请求一条双向流上的 `{ path, data }` JSON，回复 `{ code, body }`。
 - 设备身份与签名：桌面把连接对端的 EndpointId 与登记设备公钥绑定校验，手机用同一把 iroh 密钥签名请求；多台电脑时在手机设置里切换当前电脑。
 
