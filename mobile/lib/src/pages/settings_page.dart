@@ -163,7 +163,7 @@ class _SettingsPageState extends State<SettingsPage> {
       builder: (ctx) => AlertDialog(
         title: const Text('移除本机档案？'),
         content: Text(
-          '将删除这台手机上保存的「${profile.label}」设备密钥与客户端证书。桌面端的设备绑定不受影响；如需彻底断开，请在 Nioma「设置 → 远程连接」解除绑定。',
+          '将删除这台手机上保存的「${profile.label}」配对档案（设备公钥与端点）。桌面端的设备绑定不受影响；如需彻底断开，请在 Nioma「设置 → 远程连接」解除绑定。',
         ),
         actions: [
           TextButton(
@@ -471,7 +471,7 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               const Padding(
                 padding: EdgeInsets.all(16),
-                child: Text('密钥和证书保存在本机安全存储中。要解除绑定，请在电脑端打开「设置 → 远程连接」。'),
+                child: Text('设备身份与配对档案保存在本机安全存储中。要解除绑定，请在电脑端打开「设置 → 远程连接」。'),
               ),
             ],
           ),

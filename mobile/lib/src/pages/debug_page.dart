@@ -35,8 +35,8 @@ class _EndpointTestResult {
 }
 
 /// 调试诊断页：
-/// - 展示本机档案摘要（不含私钥/证书内容/配对码）；
-/// - 逐线路测试 hello（TLS 固定指纹 + mTLS + 设备签名），显示延迟与错误；
+/// - 展示本机档案摘要（不含私钥/签名/配对码）；
+/// - 逐线路测试 hello（Iroh 端点连接 + 设备签名），显示延迟与错误；
 /// - 查看最近请求日志（方法/主机/结果/错误码/耗时）并一键复制诊断信息。
 class DebugPage extends StatefulWidget {
   const DebugPage({super.key, required this.repository});
@@ -269,7 +269,7 @@ class _DebugPageState extends State<DebugPage> {
               children: [
                 const InfoBanner(
                   message:
-                      '仅用于排查连接问题：日志只记录请求方法、主机、结果、错误码与耗时，不包含私钥、证书内容、签名、任务正文或审批命令。',
+                      '仅用于排查连接问题：日志只记录请求方法、主机、结果、错误码与耗时，不包含私钥、签名、任务正文或审批命令。',
                   icon: Icons.privacy_tip_outlined,
                 ),
                 if (_error != null)
