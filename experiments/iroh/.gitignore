@@ -1,0 +1,5 @@
+node_modules/
+android-spike/.gradle/
+android-spike/app/build/
+android-spike/build/
+android-spike/local.properties

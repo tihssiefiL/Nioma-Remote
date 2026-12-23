@@ -16,7 +16,7 @@ class ApprovalCard extends StatefulWidget {
     this.showTask = true,
   });
 
-  final RemoteApprovalEntry entry;
+  final RemoteInteractionEntry entry;
   final Future<void> Function(String decision) onDecide;
   final bool showTask;
 
@@ -42,7 +42,9 @@ class _ApprovalCardState extends State<ApprovalCard> {
       await widget.onDecide(decision);
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$error')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('$error')));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -61,7 +63,10 @@ class _ApprovalCardState extends State<ApprovalCard> {
           child: SingleChildScrollView(child: _ApprovalDetail(entry: entry)),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
           FilledButton(
             style: decision == 'deny'
                 ? FilledButton.styleFrom(
@@ -116,13 +121,9 @@ class _ApprovalCardState extends State<ApprovalCard> {
     if (mounted) setState(() => _holdProgress = 0);
   }
 
-  String? _blockedReason(RemoteApprovalEntry entry) {
-    if (entry.canApprove || entry.isDenied) return null;
-    if (entry.otherDeviceTask) return '该任务由其他设备提交，本设备不能代为审批。';
-    if (entry.risk == 'high' || entry.risk == 'out_of_scope') {
-      return '桌面未给本设备开启「批准高危项」权限，只能拒绝。';
-    }
-    return '桌面未给本设备开启「审批普通交互项」权限，只能拒绝。';
+  String? _blockedReason(RemoteInteractionEntry entry) {
+    if (entry.isDenied || entry.canApprove || entry.canReject) return null;
+    return '该操作只能在电脑上处理。';
   }
 
   @override
@@ -147,24 +148,32 @@ class _ApprovalCardState extends State<ApprovalCard> {
                 Expanded(
                   child: Text(
                     entry.ruleTitle,
-                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],
             ),
-            if (widget.showTask)
+            if (widget.showTask && (entry.taskTitle ?? '').isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
                 child: Row(
                   children: [
-                    Icon(Icons.assignment_outlined, size: 14, color: scheme.outline),
+                    Icon(
+                      Icons.assignment_outlined,
+                      size: 14,
+                      color: scheme.outline,
+                    ),
                     const SizedBox(width: 4),
                     Expanded(
                       child: Text(
                         '任务：${entry.taskTitle}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
                       ),
                     ),
                   ],
@@ -177,7 +186,11 @@ class _ApprovalCardState extends State<ApprovalCard> {
             if (entry.cwd != null && entry.cwd!.isNotEmpty)
               _KeyValue(label: '工作目录', value: entry.cwd!),
             if (entry.targetPath != null && entry.targetPath!.isNotEmpty)
-              _KeyValue(label: '目标路径', value: entry.targetPath!, emphasize: true),
+              _KeyValue(
+                label: '目标路径',
+                value: entry.targetPath!,
+                emphasize: true,
+              ),
             if (entry.preview.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
@@ -191,7 +204,12 @@ class _ApprovalCardState extends State<ApprovalCard> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text('• ', style: theme.textTheme.bodySmall),
-                            Expanded(child: Text(line, style: theme.textTheme.bodySmall)),
+                            Expanded(
+                              child: Text(
+                                line,
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -202,7 +220,9 @@ class _ApprovalCardState extends State<ApprovalCard> {
               padding: const EdgeInsets.only(top: 8),
               child: Text(
                 '桌面审批截止：${formatClock(entry.expiresAt)}${entry.expired ? '（已过期，刷新后消失）' : ''}',
-                style: theme.textTheme.bodySmall?.copyWith(color: scheme.outline),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.outline,
+                ),
               ),
             ),
             const Divider(height: 24),
@@ -215,7 +235,9 @@ class _ApprovalCardState extends State<ApprovalCard> {
                   Expanded(
                     child: Text(
                       '桌面策略禁止该操作：没有批准或拒绝入口，任务会按策略自行失败/终止。',
-                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.error,
+                      ),
                     ),
                   ),
                 ],
@@ -227,16 +249,21 @@ class _ApprovalCardState extends State<ApprovalCard> {
                     if (entry.canReject)
                       Expanded(
                         child: OutlinedButton.icon(
-                          onPressed: _busy ? null : () => _confirmAndDecide('deny'),
+                          onPressed: _busy
+                              ? null
+                              : () => _confirmAndDecide('deny'),
                           icon: const Icon(Icons.block),
                           label: Text(_busy ? '提交中…' : '拒绝'),
                           style: OutlinedButton.styleFrom(
                             foregroundColor: scheme.error,
-                            side: BorderSide(color: scheme.error.withValues(alpha: 0.5)),
+                            side: BorderSide(
+                              color: scheme.error.withValues(alpha: 0.5),
+                            ),
                           ),
                         ),
                       ),
-                    if (entry.canApprove && entry.canReject) const SizedBox(width: 10),
+                    if (entry.canApprove && entry.canReject)
+                      const SizedBox(width: 10),
                     if (entry.canApprove)
                       Expanded(
                         child: entry.requiresLongPress
@@ -247,7 +274,9 @@ class _ApprovalCardState extends State<ApprovalCard> {
                                 onCancel: _cancelHold,
                               )
                             : FilledButton.icon(
-                                onPressed: _busy ? null : () => _confirmAndDecide('approve'),
+                                onPressed: _busy
+                                    ? null
+                                    : () => _confirmAndDecide('approve'),
                                 icon: const Icon(Icons.check),
                                 label: Text(_busy ? '提交中…' : '批准'),
                               ),
@@ -265,13 +294,19 @@ class _ApprovalCardState extends State<ApprovalCard> {
                       Expanded(
                         child: Text(
                           blockedReason,
-                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                     ],
                   ),
                 ),
-              if (_busy) const Padding(padding: EdgeInsets.only(top: 10), child: LinearProgressIndicator()),
+              if (_busy)
+                const Padding(
+                  padding: EdgeInsets.only(top: 10),
+                  child: LinearProgressIndicator(),
+                ),
             ],
           ],
         ),
@@ -315,21 +350,29 @@ class _HoldToApproveButton extends StatelessWidget {
             child: Stack(
               alignment: Alignment.center,
               children: [
-                Container(color: enabled ? scheme.primary : scheme.onSurface.withValues(alpha: 0.12)),
+                Container(
+                  color: enabled
+                      ? scheme.primary
+                      : scheme.onSurface.withValues(alpha: 0.12),
+                ),
                 if (enabled && progress > 0)
                   Positioned.fill(
                     child: Align(
                       alignment: Alignment.centerLeft,
                       child: FractionallySizedBox(
                         widthFactor: progress.clamp(0.0, 1.0),
-                        child: Container(color: scheme.onPrimary.withValues(alpha: 0.25)),
+                        child: Container(
+                          color: scheme.onPrimary.withValues(alpha: 0.25),
+                        ),
                       ),
                     ),
                   ),
                 Text(
                   label,
                   style: TextStyle(
-                    color: enabled ? scheme.onPrimary : scheme.onSurface.withValues(alpha: 0.5),
+                    color: enabled
+                        ? scheme.onPrimary
+                        : scheme.onSurface.withValues(alpha: 0.5),
                     fontWeight: FontWeight.w600,
                     fontSize: 13,
                   ),
@@ -346,7 +389,7 @@ class _HoldToApproveButton extends StatelessWidget {
 class _ApprovalDetail extends StatelessWidget {
   const _ApprovalDetail({required this.entry});
 
-  final RemoteApprovalEntry entry;
+  final RemoteInteractionEntry entry;
 
   @override
   Widget build(BuildContext context) {
@@ -355,11 +398,16 @@ class _ApprovalDetail extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text('${entry.riskLabel} · ${entry.ruleTitle}', style: theme.textTheme.titleSmall),
+        Text(
+          '${entry.riskLabel} · ${entry.ruleTitle}',
+          style: theme.textTheme.titleSmall,
+        ),
         if (entry.targetPath != null && entry.targetPath!.isNotEmpty)
           _KeyValue(label: '目标路径', value: entry.targetPath!, emphasize: true),
-        if (entry.command != null && entry.command!.isNotEmpty) _CodeBlock(text: entry.command!),
-        if (entry.cwd != null && entry.cwd!.isNotEmpty) _KeyValue(label: '工作目录', value: entry.cwd!),
+        if (entry.command != null && entry.command!.isNotEmpty)
+          _CodeBlock(text: entry.command!),
+        if (entry.cwd != null && entry.cwd!.isNotEmpty)
+          _KeyValue(label: '工作目录', value: entry.cwd!),
         if (entry.preview.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(top: 8),
@@ -380,7 +428,9 @@ class _ApprovalDetail extends StatelessWidget {
             padding: const EdgeInsets.only(top: 8),
             child: Text(
               '高危 / 越界写入：批准前请核对完整命令与路径。',
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.error,
+              ),
             ),
           ),
       ],
@@ -406,14 +456,22 @@ class _CodeBlock extends StatelessWidget {
       ),
       child: SelectableText(
         text,
-        style: const TextStyle(fontFamily: 'monospace', fontSize: 13, height: 1.4),
+        style: const TextStyle(
+          fontFamily: 'monospace',
+          fontSize: 13,
+          height: 1.4,
+        ),
       ),
     );
   }
 }
 
 class _KeyValue extends StatelessWidget {
-  const _KeyValue({required this.label, required this.value, this.emphasize = false});
+  const _KeyValue({
+    required this.label,
+    required this.value,
+    this.emphasize = false,
+  });
 
   final String label;
   final String value;
@@ -428,7 +486,10 @@ class _KeyValue extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label, style: theme.textTheme.labelSmall?.copyWith(color: scheme.outline)),
+          Text(
+            label,
+            style: theme.textTheme.labelSmall?.copyWith(color: scheme.outline),
+          ),
           const SizedBox(height: 2),
           SelectableText(
             value,

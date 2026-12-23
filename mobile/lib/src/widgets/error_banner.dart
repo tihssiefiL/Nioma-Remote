@@ -1,10 +1,25 @@
 import 'package:flutter/material.dart';
 
-class ErrorBanner extends StatelessWidget {
+class ErrorBanner extends StatefulWidget {
   const ErrorBanner({super.key, required this.message, this.onRetry});
 
   final String message;
-  final VoidCallback? onRetry;
+  final Future<void> Function()? onRetry;
+  @override
+  State<ErrorBanner> createState() => _ErrorBannerState();
+}
+
+class _ErrorBannerState extends State<ErrorBanner> {
+  bool busy = false;
+  Future<void> retry() async {
+    if (busy) return;
+    setState(() => busy = true);
+    try {
+      await widget.onRetry!();
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -25,22 +40,40 @@ class ErrorBanner extends StatelessWidget {
             child: Padding(
               padding: const EdgeInsets.only(top: 1),
               child: Text(
-                message,
-                style: Theme.of(context)
-                    .textTheme
-                    .bodySmall
-                    ?.copyWith(color: scheme.onErrorContainer, height: 1.35),
+                widget.message,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: scheme.onErrorContainer,
+                  height: 1.35,
+                ),
               ),
             ),
           ),
-          if (onRetry != null)
+          if (widget.onRetry != null)
             TextButton(
-              onPressed: onRetry,
+              onPressed: busy ? null : retry,
               style: TextButton.styleFrom(
                 foregroundColor: scheme.onErrorContainer,
                 visualDensity: VisualDensity.compact,
               ),
-              child: const Text('重试'),
+              child: busy
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox.square(
+                          dimension: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: scheme.onErrorContainer,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '重试中',
+                          style: TextStyle(color: scheme.onErrorContainer),
+                        ),
+                      ],
+                    )
+                  : const Text('重试'),
             ),
         ],
       ),
@@ -49,7 +82,11 @@ class ErrorBanner extends StatelessWidget {
 }
 
 class InfoBanner extends StatelessWidget {
-  const InfoBanner({super.key, required this.message, this.icon = Icons.info_outline});
+  const InfoBanner({
+    super.key,
+    required this.message,
+    this.icon = Icons.info_outline,
+  });
 
   final String message;
   final IconData icon;
@@ -72,10 +109,10 @@ class InfoBanner extends StatelessWidget {
           Expanded(
             child: Text(
               message,
-              style: Theme.of(context)
-                  .textTheme
-                  .bodySmall
-                  ?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+                height: 1.4,
+              ),
             ),
           ),
         ],

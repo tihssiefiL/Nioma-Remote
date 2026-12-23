@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>UIBackgroundModes</key>
+    <array><string>fetch</string><string>processing</string></array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array><string>com.nioma.remote.refresh</string></array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -48,6 +52,6 @@
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描桌面 Nioma 的配对二维码</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于在同一 Wi-Fi 或 Tailscale 私网中连接桌面 Nioma Bridge</string>
+	<string>用于通过 Tailscale 连接已配对的电脑</string>
 </dict>
 </plist>

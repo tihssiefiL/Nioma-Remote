@@ -14,6 +14,13 @@ String formatClock(int milliseconds) {
   return '${_two(time.hour)}:${_two(time.minute)}:${_two(time.second)}';
 }
 
+/// 消息时间标注：完整的本地「年-月-日 时:分」，与桌面端同一种写法。
+String formatMessageTime(int milliseconds) {
+  if (milliseconds <= 0) return '-';
+  final time = DateTime.fromMillisecondsSinceEpoch(milliseconds);
+  return '${time.year}-${_two(time.month)}-${_two(time.day)} ${_two(time.hour)}:${_two(time.minute)}';
+}
+
 String formatDuration(int seconds) {
   if (seconds <= 0) return '0 秒';
   final minutes = seconds ~/ 60;
