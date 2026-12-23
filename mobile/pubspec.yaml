@@ -49,6 +49,11 @@ dependencies:
   # Apple 0.9.4 尚未实现 platform_interface 0.9.4 新增的前台服务参数。
   workmanager_android: 0.9.2
   workmanager_platform_interface: 0.9.3
+  image_picker: ^1.1.2
+  # 本地插件：Iroh 原生通道（主引擎与后台隔离区共用）。
+  nioma_iroh:
+    path: plugins/nioma_iroh
+  file_picker: ^10.1.2
 
 dev_dependencies:
   flutter_test:
@@ -71,6 +76,9 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+
+  assets:
+    - assets/nioma_logo.png
 
   # To add assets to your application, add an assets section, like this:
   # assets:

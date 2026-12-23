@@ -1,8 +1,13 @@
-import 'package:flutter/foundation.dart';
+import 'conversation_cache.dart';
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:workmanager/workmanager.dart';
+
 import 'conversation.dart';
 import 'desktop_session.dart';
 import 'models.dart';
@@ -10,8 +15,17 @@ import 'store.dart';
 
 const _job = 'com.nioma.remote.refresh';
 const _enabled = 'notification_enabled';
+const _modeKey = 'notify_mode';
+const _lastOkKey = 'notify_last_ok';
+const _lastErrorKey = 'notify_last_error';
+const _timelyHeartbeatKey = 'notify_timely_heartbeat';
+
+/// 及时提醒（Android 前台服务）的状态通道：只负责常驻通知与保活，不做网络请求。
+const _timelyChannel = MethodChannel('com.nioma.remote/timely');
+
 final _plugin = FlutterLocalNotificationsPlugin();
 
+/// 点击通知时写入的载荷（`[deviceId, kind, targetId, sessionId?]`）。
 final tappedNotification = ValueNotifier<String?>(null);
 
 Future<void> listenForNotifications() async {
@@ -44,11 +58,206 @@ Future<void> _init() async {
   );
 }
 
+/* ------------------------------ 通知事件模型 ------------------------------ */
+
+/// 一条可提醒的事件：稳定标识 + 类别 + 跳转目标。
+///
+/// 标识由「类别 + 对象 + 运行轮次/尝试次数」组成，不含消息正文；锁屏只展示通用提示。
+class NotificationEvent {
+  final String key;
+  final String category;
+  final String targetKind;
+  final String targetId;
+  final String? sessionId;
+
+  const NotificationEvent({
+    required this.key,
+    required this.category,
+    required this.targetKind,
+    required this.targetId,
+    this.sessionId,
+  });
+
+  bool get isPending =>
+      category == 'approval' || category == 'ask_user' || category == 'plan';
+
+  String get body => switch (category) {
+    'approval' => '有操作等待确认',
+    'ask_user' => '电脑端有问题等你回答',
+    'plan' => '有执行方案等待确认',
+    'failed' => '回复或任务失败，点按查看结果',
+    'stopped' => '回复或任务已停止',
+    'success' => '回复或任务已完成',
+    _ => '项目对话有新回复',
+  };
+
+  /// 通知载荷：电脑、目标类别与目标 id；不含任何消息内容。
+  String payload(String deviceId) => jsonEncode([
+    deviceId,
+    targetKind,
+    targetId,
+    if (sessionId != null) sessionId,
+  ]);
+}
+
+/// 解析通知载荷（兼容旧格式 `[device, 'session'|'task', target]`）。
+class NotificationTarget {
+  final String deviceId;
+  final String kind; // session | task | pending
+  final String targetId;
+  final String? sessionId;
+
+  const NotificationTarget({
+    required this.deviceId,
+    required this.kind,
+    required this.targetId,
+    this.sessionId,
+  });
+
+  static NotificationTarget? parse(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      return null;
+    }
+    if (decoded is! List || decoded.length < 3) return null;
+    final device = decoded[0];
+    final kind = decoded[1];
+    final target = decoded[2];
+    if (device is! String || kind is! String || target is! String) return null;
+    if (kind != 'session' && kind != 'task' && kind != 'pending') return null;
+    final sessionId = decoded.length > 3 && decoded[3] is String
+        ? decoded[3] as String
+        : null;
+    return NotificationTarget(
+      deviceId: device,
+      kind: kind,
+      targetId: target,
+      sessionId: sessionId,
+    );
+  }
+}
+
+String _categoryForRunStatus(String? status) => switch (status) {
+  'failed' => 'failed',
+  'stopped' || 'interrupted' => 'stopped',
+  'done' => 'success',
+  _ => 'reply',
+};
+
+String _categoryForTaskStatus(String status) => switch (status) {
+  'completed' => 'success',
+  'cancelled' => 'stopped',
+  _ => 'failed',
+};
+
+/// 从任务、待处理交互与会话列表推导可提醒事件。
+///
+/// - 交互按 `kind` 区分审批 / 提问 / 方案；Worker 任务交互定位到任务，对话交互定位到待处理卡片；
+/// - 普通会话按 `lastRunId` 对应轮次的真实终态（`lastRunStatus`）判断，旧电脑退回「有新回复」；
+/// - Worker 任务按任务与尝试次数判断终态；Worker 会话不再重复提醒，避免同一任务两条通知；
+/// - 同一待处理交互同时出现在交互列表与会话摘要里时只保留交互事件。
+List<NotificationEvent> notificationEvents(
+  List<WorkerTask> tasks,
+  List<RemoteInteractionEntry> interactions,
+  ConversationList chats,
+) {
+  final events = <NotificationEvent>[];
+  final interactionIds = {for (final entry in interactions) entry.id};
+
+  for (final entry in interactions) {
+    final category = entry.kind == 'approval' ||
+            entry.kind == 'ask_user' ||
+            entry.kind == 'plan'
+        ? entry.kind
+        : 'approval';
+    if (entry.taskId != null) {
+      events.add(
+        NotificationEvent(
+          key: 'i:$category:task:${entry.taskId}:${entry.id}',
+          category: category,
+          targetKind: 'task',
+          targetId: entry.taskId!,
+          sessionId: entry.sessionId.isEmpty ? null : entry.sessionId,
+        ),
+      );
+    } else {
+      events.add(
+        NotificationEvent(
+          key: 'i:$category:session:${entry.sessionId}:${entry.id}',
+          category: category,
+          targetKind: 'pending',
+          targetId: entry.id,
+          sessionId: entry.sessionId.isEmpty ? null : entry.sessionId,
+        ),
+      );
+    }
+  }
+
+  for (final chat in chats.items) {
+    // Worker 任务由任务列表提醒，避免同一任务两条通知。
+    if (chat.workerTaskId != null) continue;
+    if (chat.pendingInteractionId != null) {
+      // 交互列表里已有同一待处理项：只保留交互事件，不重复提醒。
+      if (interactionIds.contains(chat.pendingInteractionId)) continue;
+      // 会话摘要显示有待处理项但交互列表里没有（旧电脑或列表滞后）：仍提醒待处理卡片。
+      events.add(
+        NotificationEvent(
+          key: 'p:${chat.id}:${chat.pendingInteractionId}',
+          category: 'approval',
+          targetKind: 'pending',
+          targetId: chat.pendingInteractionId!,
+          sessionId: chat.id,
+        ),
+      );
+    }
+    final runId = chat.lastRunId;
+    if (runId == null || runId.isEmpty) continue;
+    final category = _categoryForRunStatus(chat.lastRunStatus);
+    events.add(
+      NotificationEvent(
+        key: 's:${chat.id}:$runId:${chat.lastRunStatus ?? 'reply'}',
+        category: category,
+        targetKind: 'session',
+        targetId: chat.id,
+      ),
+    );
+  }
+
+  for (final task in tasks) {
+    if (!task.isTerminal) continue;
+    events.add(
+      NotificationEvent(
+        key: 't:${task.id}:${task.attempt}:${task.status}',
+        category: _categoryForTaskStatus(task.status),
+        targetKind: 'task',
+        targetId: task.id,
+      ),
+    );
+  }
+  return events;
+}
+
+/// 兼容旧调用：只返回事件标识集合。
+Set<String> notificationKeys(
+  List<WorkerTask> tasks,
+  List<RemoteInteractionEntry> interactions,
+  ConversationList chats,
+) => {for (final event in notificationEvents(tasks, interactions, chats)) event.key};
+
 @pragma('vm:entry-point')
 void notificationDispatcher() {
   Workmanager().executeTask((_, _) async {
     const store = SecureKeyValueStore();
     if (!await notificationsEnabled(store)) return true;
+    // 及时提醒服务正在轮询时，周期任务不再重复请求。
+    final heartbeat = int.tryParse(await store.read(_timelyHeartbeatKey) ?? '');
+    if (heartbeat != null &&
+        DateTime.now().millisecondsSinceEpoch - heartbeat < 30000) {
+      return true;
+    }
     final profile = (await ProfileRepository(store).loadAll()).lastOrNull;
     if (profile == null) return true;
     final session = DesktopSession(profile);
@@ -59,8 +268,12 @@ void notificationDispatcher() {
         session.conversations(),
       ).wait;
       await notifyUpdates(store, profile.id, tasks, interactions, chats);
+      await ConversationCache(store, profile).sync(session, chats);
+      await store.write(_lastOkKey, '${DateTime.now().millisecondsSinceEpoch}');
+      await store.write(_lastErrorKey, '');
       return true;
-    } catch (_) {
+    } catch (e) {
+      await store.write(_lastErrorKey, '周期检查失败：$e');
       return false;
     } finally {
       session.dispose();
@@ -76,6 +289,7 @@ Future<bool> setNotifications(KeyValueStore store, bool enable) async {
   await Workmanager().initialize(notificationDispatcher);
   if (!enable) {
     await store.write(_enabled, '0');
+    await TimelyNotifications.instance.stop(store);
     await Workmanager().cancelByUniqueName(_job);
     await _plugin.cancelAll();
     return false;
@@ -92,6 +306,7 @@ Future<bool> setNotifications(KeyValueStore store, bool enable) async {
             >()
             ?.requestPermissions(alert: true, sound: true, badge: true);
   if (granted != true) return false;
+  // 15 分钟周期检查始终保留作为兜底；系统可能延迟。
   await Workmanager().registerPeriodicTask(
     _job,
     _job,
@@ -99,25 +314,73 @@ Future<bool> setNotifications(KeyValueStore store, bool enable) async {
     constraints: Constraints(networkType: NetworkType.connected),
   );
   await store.write(_enabled, '1');
+  if (await store.read(_modeKey) == null) {
+    await store.write(_modeKey, 'periodic');
+  }
   return true;
 }
 
-// 只保存事件标识，不在锁屏或通知缓存中暴露消息、命令、路径。
-Set<String> notificationKeys(
-  List<WorkerTask> tasks,
-  List<RemoteInteractionEntry> interactions,
-  ConversationList chats,
-) => {
-  for (final task in tasks)
-    if (task.isTerminal) 't:${task.id}:${task.attempt}:${task.finishedAt}',
-  for (final interaction in interactions) 'a:${interaction.id}',
-  for (final c in chats.items)
-    if (c.workerTaskId == null && c.pendingInteractionId != null)
-      'p:${c.id}:${c.pendingInteractionId}',
-  for (final chat in chats.items)
-    if (chat.workerTaskId == null && chat.lastRunId != null)
-      's:${chat.id}:${chat.lastRunId}',
-};
+/// 设置页展示的通知状态：权限、当前模式、最近成功检查与失败原因。
+class NotificationStatus {
+  final bool enabled;
+  final bool permissionGranted;
+  final String mode; // off | periodic | timely
+  final int? lastOkAt;
+  final String? lastError;
+  final bool timelySupported;
+
+  const NotificationStatus({
+    required this.enabled,
+    required this.permissionGranted,
+    required this.mode,
+    this.lastOkAt,
+    this.lastError,
+    this.timelySupported = false,
+  });
+
+  String get modeLabel => switch (mode) {
+    'timely' => '及时提醒（前台服务，约 6 秒检查）',
+    'periodic' => '周期检查（约 15 分钟，系统可能延迟）',
+    _ => '未开启',
+  };
+}
+
+Future<NotificationStatus> notificationStatus(KeyValueStore store) async {
+  final enabled = await notificationsEnabled(store);
+  final mode = enabled ? (await store.read(_modeKey) ?? 'periodic') : 'off';
+  var granted = false;
+  try {
+    if (Platform.isAndroid) {
+      granted =
+          await _plugin
+              .resolvePlatformSpecificImplementation<
+                AndroidFlutterLocalNotificationsPlugin
+              >()
+              ?.areNotificationsEnabled() ??
+          false;
+    } else if (Platform.isIOS) {
+      final permissions = await _plugin
+          .resolvePlatformSpecificImplementation<
+            IOSFlutterLocalNotificationsPlugin
+          >()
+          ?.checkPermissions();
+      granted =
+          permissions?.isEnabled ?? false;
+    }
+  } catch (_) {
+    granted = false;
+  }
+  return NotificationStatus(
+    enabled: enabled,
+    permissionGranted: granted,
+    mode: mode,
+    lastOkAt: int.tryParse(await store.read(_lastOkKey) ?? ''),
+    lastError: (await store.read(_lastErrorKey) ?? '').isEmpty
+        ? null
+        : await store.read(_lastErrorKey),
+    timelySupported: Platform.isAndroid,
+  );
+}
 
 Future<void> notifyUpdates(
   KeyValueStore store,
@@ -133,42 +396,23 @@ Future<void> notifyUpdates(
   final known = previous == null
       ? <String>{}
       : (jsonDecode(previous) as List).cast<String>().toSet();
-  final current = notificationKeys(tasks, interactions, chats);
-  final fresh = current.difference(known);
-  if (previous != null && fresh.isEmpty) return;
+  final events = notificationEvents(tasks, interactions, chats);
+  final current = events.map((event) => event.key).toSet();
+  var fresh = events.where((event) => !known.contains(event.key)).toList();
   if (previous == null) {
-    fresh.removeWhere((e) => !e.startsWith('a:') && !e.startsWith('p:'));
+    // 首次启用只提醒仍待处理的事项，不重放历史完成/回复。
+    fresh = fresh.where((event) => event.isPending).toList();
   }
   // 前台界面自己在刷新列表，系统通知与界面重复，而且包括当前正在看的会话；
   // 只跳过弹出，已见事件照常写入，切到后台后不会把前台看过的积压事件补弹一遍。
   if (fresh.isNotEmpty && !foreground) {
     await _init();
-    for (final item in fresh) {
-      final kind = item[0];
-      final interaction = kind == 'a'
-          ? interactions.firstWhere((entry) => 'a:${entry.id}' == item)
-          : null;
-      final target = interaction != null
-          ? (interaction.taskId ?? interaction.sessionId)
-          : item.substring(2, item.lastIndexOf(':'));
+    for (final event in fresh) {
       await _plugin.show(
-        payload: jsonEncode([
-          device,
-          kind == 's' ||
-                  kind == 'p' ||
-                  (interaction != null && interaction.taskId == null)
-              ? 'session'
-              : 'task',
-          target,
-        ]),
-        id: item.hashCode & 0x7fffffff,
+        payload: event.payload(device),
+        id: event.key.hashCode & 0x7fffffff,
         title: 'Nioma',
-        body: switch (item[0]) {
-          'p' => '项目对话有待确认的操作',
-          'a' => '有新操作等待确认（审批 / 提问 / 方案）',
-          's' => '项目对话有新回复',
-          _ => '远程任务已结束，点按查看结果',
-        },
+        body: event.body,
         notificationDetails: const NotificationDetails(
           android: AndroidNotificationDetails(
             'nioma_updates',
@@ -184,13 +428,124 @@ Future<void> notifyUpdates(
       );
     }
   }
-  final merged = {...known.difference(current), ...current}.toList();
-  await store.write(
-    key,
-    jsonEncode(
-      merged.length > current.length + 600
-          ? merged.sublist(merged.length - current.length - 600)
-          : merged,
-    ),
-  );
+  // 已见集合只增不减（有界）：刷新、分页或重连后同一事件不会再次弹出。
+  final merged = [...known, ...current.where((k) => !known.contains(k))];
+  final bounded = merged.length > 800 ? merged.sublist(merged.length - 800) : merged;
+  await store.write(key, jsonEncode(bounded));
+}
+
+/* --------------------------- 及时提醒（Android） --------------------------- */
+
+/// 及时提醒：Android 前台服务保持进程存活 + Dart 侧轻量轮询。
+///
+/// 轮询轻量状态，仅为已缓存且有更新的会话补拉正文，断线退避；前台服务被系统停止后
+/// 不再继续请求。服务本身不做网络请求，也不收集任何内容。
+class TimelyNotifications {
+  TimelyNotifications._();
+  static final TimelyNotifications instance = TimelyNotifications._();
+
+  Timer? _timer;
+  KeyValueStore? _store;
+  bool _polling = false;
+  int _failures = 0;
+
+  Future<bool> _channel(String method) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _timelyChannel.invokeMethod<bool>(method) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> supported() async => await _channel('isSupported');
+  Future<bool> running() async => await _channel('isRunning');
+
+  /// 由用户在设置页前台主动开启：启动常驻通知服务并开始轻量轮询。
+  Future<bool> start(KeyValueStore store) async {
+    if (!Platform.isAndroid) return false;
+    if (!await notificationsEnabled(store)) return false;
+    final started = await _channel('start');
+    if (!started) return false;
+    _store = store;
+    await store.write(_modeKey, 'timely');
+    _failures = 0;
+    _schedule(const Duration(seconds: 3));
+    return true;
+  }
+
+  Future<void> stop(KeyValueStore store) async {
+    _timer?.cancel();
+    _timer = null;
+    _store = null;
+    await _channel('stop');
+    if (await notificationsEnabled(store)) {
+      await store.write(_modeKey, 'periodic');
+    }
+  }
+
+  /// 冷启动时恢复：用户之前开了及时提醒且通知仍启用，则重新启动服务与轮询。
+  Future<void> resumeIfNeeded(KeyValueStore store) async {
+    if (!Platform.isAndroid) return;
+    if (!await notificationsEnabled(store)) return;
+    if (await store.read(_modeKey) != 'timely') return;
+    await start(store);
+  }
+
+  void _schedule(Duration delay) {
+    _timer?.cancel();
+    _timer = Timer(delay, _poll);
+  }
+
+  Future<void> _poll() async {
+    final store = _store;
+    if (store == null) return;
+    if (_polling) {
+      _schedule(const Duration(seconds: 2));
+      return;
+    }
+    _polling = true;
+    try {
+      if (!await notificationsEnabled(store)) {
+        await stop(store);
+        return;
+      }
+      if (!await running()) {
+        // 前台服务被系统停止：不再请求，等待用户重新开启。
+        _schedule(const Duration(seconds: 30));
+        return;
+      }
+      final profile = (await ProfileRepository(store).loadAll()).lastOrNull;
+      if (profile == null) {
+        _schedule(const Duration(seconds: 15));
+        return;
+      }
+      final session = DesktopSession(profile);
+      try {
+        final (tasks, interactions, chats) = await (
+          session.listTasks(limit: 100),
+          session.listInteractions(),
+          session.conversations(),
+        ).wait;
+        await notifyUpdates(store, profile.id, tasks, interactions, chats);
+        await ConversationCache(store, profile).sync(session, chats);
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await store.write(_lastOkKey, '$now');
+        await store.write(_timelyHeartbeatKey, '$now');
+        await store.write(_lastErrorKey, '');
+        _failures = 0;
+        _schedule(const Duration(seconds: 6));
+      } finally {
+        session.dispose();
+      }
+    } catch (e) {
+      _failures += 1;
+      await store.write(_lastErrorKey, '及时提醒失败：$e');
+      // 失败退避上限 24 秒：息屏重连恢复后尽快补上通知（超过 10 秒目标也要尽快送达）。
+      final seconds = (6 * _failures).clamp(6, 24);
+      _schedule(Duration(seconds: seconds));
+    } finally {
+      _polling = false;
+    }
+  }
 }

@@ -1,4 +1,4 @@
-package com.nioma.nioma_remote
+package com.nioma.iroh
 
 import android.content.Context
 import android.net.ConnectivityManager
@@ -258,8 +258,9 @@ class IrohBridge(private val context: Context) {
         private const val TAG = "NiomaIroh"
         private val ALPN = "nioma/remote/1".toByteArray()
         private const val MAX_REPLY_BYTES = 4_000_000u
-        private const val CONNECT_TIMEOUT_MS = 25_000L
-        private const val FIRST_ATTEMPT_TIMEOUT_MS = 8_000L
-        private const val REQUEST_TIMEOUT_MS = 25_000L
+        // 息屏后 Wi-Fi 省电会丢包：连接失效时快速失败并重连，避免等 25 秒才重试（及时提醒延迟目标 10 秒内）。
+        private const val CONNECT_TIMEOUT_MS = 8_000L
+        private const val FIRST_ATTEMPT_TIMEOUT_MS = 6_000L
+        private const val REQUEST_TIMEOUT_MS = 15_000L
     }
 }

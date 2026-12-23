@@ -12,11 +12,10 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
-	"log"
+
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,15 +26,12 @@ import (
 
 type fakeCall struct {
 	Path string
-	Auth string
+
 	Body string
 }
 
 type fakeNioma struct {
-	t      *testing.T
-	server *httptest.Server
-	token  string
-
+	t          *testing.T
 	mu         sync.Mutex
 	calls      []fakeCall
 	deviceIDs  []string
@@ -47,23 +43,8 @@ type fakeNioma struct {
 
 func newFakeNioma(t *testing.T) *fakeNioma {
 	t.Helper()
-	f := &fakeNioma{t: t, token: "test-bridge-token", pairState: "pending", deviceID: "rd-phone-1"}
-	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
-	t.Cleanup(f.server.Close)
+	f := &fakeNioma{t: t, pairState: "pending", deviceID: "rd-phone-1"}
 	return f
-}
-
-func (f *fakeNioma) setDeviceIDs(ids ...string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.deviceIDs = append([]string(nil), ids...)
-}
-
-func (f *fakeNioma) approve(deviceID string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.pairState = "approved"
-	f.deviceID = deviceID
 }
 
 func (f *fakeNioma) setRPCRevoked(revoked bool) {
@@ -87,26 +68,11 @@ func (f *fakeNioma) callsTo(path string) []fakeCall {
 func (f *fakeNioma) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	f.mu.Lock()
-	f.calls = append(f.calls, fakeCall{Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Body: string(body)})
-	authOK := r.Header.Get("Authorization") == "Bearer "+f.token
+	f.calls = append(f.calls, fakeCall{Path: r.URL.Path, Body: string(body)})
 	f.mu.Unlock()
-
-	w.Header().Set("Content-Type", "application/json")
-	if !authOK {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"ok":false,"error":{"code":"REMOTE_AUTH_FAILED","message":"Bridge 凭据无效或已撤销"}}`))
-		return
-	}
 	switch r.URL.Path {
-	case "/remote/bridge/heartbeat":
-		f.mu.Lock()
-		ids := append([]string(nil), f.deviceIDs...)
-		f.mu.Unlock()
-		raw, _ := json.Marshal(map[string]any{
-			"ok":     true,
-			"result": map[string]any{"serverTime": time.Now().UnixMilli(), "deviceIds": ids},
-		})
-		_, _ = w.Write(raw)
+	case "/remote/pair/invite":
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"sessionId":"tn-test","code":"challenge"}}`))
 	case "/remote/pair":
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"requestId":"rpr-1","status":"pending_confirmation"}}`))
 	case "/remote/pair/status":
@@ -155,15 +121,22 @@ func rootPool(certs *certStore) *x509.CertPool {
 	return pool
 }
 
-func startBridge(t *testing.T, nioma *fakeNioma) (*Bridge, string, *certStore) {
+func startTransport(t *testing.T, nioma *fakeNioma) (*Transport, string, *certStore) {
 	t.Helper()
-	cfg := Config{NiomaURL: nioma.server.URL + "/remote", BridgeToken: nioma.token, Port: 17892}
 	certs, err := loadOrCreateCertStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("loadOrCreateCertStore: %v", err)
 	}
-	b := newBridge(cfg, certs, log.New(io.Discard, "", 0), nil, "127.0.0.1:0")
-	ln, err := b.listen()
+	b := newTransport(certs, func(ctx context.Context, path string, data []byte) (int, []byte, error) {
+		w := httptest.NewRecorder()
+		nioma.handle(w, httptest.NewRequestWithContext(ctx, "POST", "/remote"+path, bytes.NewReader(data)))
+		return w.Code, w.Body.Bytes(), nil
+	})
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := tls.NewListener(raw, b.tlsConfig())
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -293,7 +266,7 @@ func errorCode(out map[string]any) string {
 
 func TestTLS13OnlyAndFingerprint(t *testing.T) {
 	nioma := newFakeNioma(t)
-	_, addr, certs := startBridge(t, nioma)
+	_, addr, certs := startTransport(t, nioma)
 
 	if _, err := tls.Dial("tcp", addr, &tls.Config{
 		InsecureSkipVerify: true,
@@ -323,7 +296,7 @@ func TestTLS13OnlyAndFingerprint(t *testing.T) {
 
 func TestPairingIssuesMTLSCertAndRPCWorks(t *testing.T) {
 	nioma := newFakeNioma(t)
-	_, addr, certs := startBridge(t, nioma)
+	_, addr, certs := startTransport(t, nioma)
 	base := "https://" + addr
 
 	key := newECDSAKey(t)
@@ -342,9 +315,7 @@ func TestPairingIssuesMTLSCertAndRPCWorks(t *testing.T) {
 	if len(pairCalls) != 1 {
 		t.Fatalf("expected 1 upstream pair call, got %d", len(pairCalls))
 	}
-	if pairCalls[0].Auth != "Bearer "+nioma.token {
-		t.Fatalf("unexpected upstream auth: %q", pairCalls[0].Auth)
-	}
+
 	var forwarded map[string]any
 	if err := json.Unmarshal([]byte(pairCalls[0].Body), &forwarded); err != nil {
 		t.Fatalf("forwarded pair body: %v", err)
@@ -369,8 +340,10 @@ func TestPairingIssuesMTLSCertAndRPCWorks(t *testing.T) {
 		t.Fatal("client cert must not be issued before desktop approval")
 	}
 
-	// 桌面确认后：返回设备信息并签发客户端证书（CN = 设备 ID，由 Bridge CA 签发）
-	nioma.approve("rd-phone-1")
+	// 桌面确认后：返回设备信息并签发客户端证书（CN = 设备 ID，由 Transport CA 签发）
+	nioma.mu.Lock()
+	nioma.pairState = "approved"
+	nioma.mu.Unlock()
 	_, approved := mustPost(t, plainClient(certs), base+"/v1/pair/status", map[string]any{
 		"sessionId": "rs-1",
 		"publicKey": "device-ed25519-pub",
@@ -419,8 +392,8 @@ func TestPairingIssuesMTLSCertAndRPCWorks(t *testing.T) {
 		t.Fatalf("rpc failed: %d %v", status, ok)
 	}
 	rpcCalls := nioma.callsTo("/remote")
-	if len(rpcCalls) != 1 || rpcCalls[0].Auth != "Bearer "+nioma.token {
-		t.Fatalf("rpc not forwarded with token: %+v", rpcCalls)
+	if len(rpcCalls) != 1 {
+		t.Fatalf("rpc not forwarded : %+v", rpcCalls)
 	}
 	if rpcCalls[0].Body != `{"deviceId":"rd-phone-1","method":"tasks/list","requestId":"r1"}` {
 		t.Fatalf("rpc body altered: %s", rpcCalls[0].Body)
@@ -432,7 +405,7 @@ func TestPairingIssuesMTLSCertAndRPCWorks(t *testing.T) {
 		t.Fatalf("expected 403 REMOTE_DEVICE_MISMATCH, got %d %v", status, mismatch)
 	}
 
-	// 不是本 Bridge CA 签发的客户端证书：TLS 握手就失败
+	// 不是本 Transport CA 签发的客户端证书：TLS 握手就失败
 	other, err := loadOrCreateCertStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("other certs: %v", err)
@@ -443,56 +416,14 @@ func TestPairingIssuesMTLSCertAndRPCWorks(t *testing.T) {
 	}
 }
 
-func TestHeartbeatReportsEndpointsAndRevokesMissingDevices(t *testing.T) {
-	nioma := newFakeNioma(t)
-	b, _, certs := startBridge(t, nioma)
-	b.port = 19000
-	b.advertise = []string{"192.168.1.20:19000", "https://100.101.102.103:19000"}
-	nioma.setDeviceIDs("rd-a")
-
-	if err := b.heartbeatOnce(context.Background()); err != nil {
-		t.Fatalf("heartbeatOnce: %v", err)
-	}
-	beats := nioma.callsTo("/remote/bridge/heartbeat")
-	if len(beats) != 1 || beats[0].Auth != "Bearer "+nioma.token {
-		t.Fatalf("unexpected heartbeat calls: %+v", beats)
-	}
-	var beat struct {
-		Version   string     `json:"version"`
-		Endpoints []Endpoint `json:"endpoints"`
-	}
-	if err := json.Unmarshal([]byte(beats[0].Body), &beat); err != nil {
-		t.Fatalf("heartbeat body: %v", err)
-	}
-	if beat.Version != bridgeVersion {
-		t.Fatalf("version = %q", beat.Version)
-	}
-	foundLAN, foundTS := false, false
-	for _, ep := range beat.Endpoints {
-		if ep.CertFingerprint != certs.serverFingerprint {
-			t.Fatalf("endpoint fingerprint = %q, want %q", ep.CertFingerprint, certs.serverFingerprint)
-		}
-		if ep.URL == "https://192.168.1.20:19000" && ep.Kind == "lan" {
-			foundLAN = true
-		}
-		if ep.URL == "https://100.101.102.103:19000" && ep.Kind == "tailscale" {
-			foundTS = true
-		}
-	}
-	if !foundLAN || !foundTS {
-		t.Fatalf("heartbeat endpoints missing LAN/Tailscale: %+v", beat.Endpoints)
-	}
-
-	// 设备从桌面消失：下一次心跳把它记为已撤销并断开现有连接
+func TestDirectRevocation(t *testing.T) {
+	b, _, _ := startTransport(t, newFakeNioma(t))
 	conn := newConnForTest(t, b)
 	b.mu.Lock()
 	b.conns[conn] = "rd-a"
 	b.connsByDevice["rd-a"] = map[net.Conn]struct{}{conn: {}}
 	b.mu.Unlock()
-	nioma.setDeviceIDs()
-	if err := b.heartbeatOnce(context.Background()); err != nil {
-		t.Fatalf("second heartbeatOnce: %v", err)
-	}
+	b.revokeDevice("rd-a")
 	if !b.isRevoked("rd-a") {
 		t.Fatal("rd-a should be marked revoked after disappearing from heartbeat")
 	}
@@ -516,14 +447,14 @@ func (c *fakeConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1}
 }
 
-func newConnForTest(t *testing.T, _ *Bridge) *fakeConn {
+func newConnForTest(t *testing.T, _ *Transport) *fakeConn {
 	t.Helper()
 	return &fakeConn{}
 }
 
 func TestUpstreamRevocationClosesConnectionAfterReply(t *testing.T) {
 	nioma := newFakeNioma(t)
-	_, addr, certs := startBridge(t, nioma)
+	_, addr, certs := startTransport(t, nioma)
 	base := "https://" + addr
 	key := newECDSAKey(t)
 	cert := clientCertForTest(t, certs, key, "rd-revoked")
@@ -553,75 +484,5 @@ func TestUpstreamRevocationClosesConnectionAfterReply(t *testing.T) {
 	status, ok = mustPost(t, mtlsClient(certs, healthy), base+"/v1/rpc", map[string]any{"deviceId": "rd-ok"})
 	if status != http.StatusOK || ok["ok"] != true {
 		t.Fatalf("healthy device rpc failed: %d %v", status, ok)
-	}
-}
-
-func TestDetectEndpointsWithAdvertise(t *testing.T) {
-	eps := detectEndpoints(17892, []string{
-		"192.168.1.20",
-		"example.local:18000",
-		"https://100.101.102.103:17892",
-		"192.168.1.20",
-	}, "fp")
-	byURL := map[string]Endpoint{}
-	dup := 0
-	for _, ep := range eps {
-		if _, exists := byURL[ep.URL]; exists {
-			dup++
-		}
-		byURL[ep.URL] = ep
-	}
-	if dup != 0 {
-		t.Fatalf("endpoints should be deduped, got duplicates: %d", dup)
-	}
-	wants := map[string]string{
-		"https://192.168.1.20:17892":    "lan",
-		"https://example.local:18000":   "lan",
-		"https://100.101.102.103:17892": "tailscale",
-	}
-	for url, kind := range wants {
-		ep, ok := byURL[url]
-		if !ok {
-			t.Fatalf("missing endpoint %s in %+v", url, eps)
-		}
-		if ep.Kind != kind || ep.CertFingerprint != "fp" {
-			t.Fatalf("endpoint %s = %+v", url, ep)
-		}
-	}
-}
-
-func TestConfigRoundTripAndUpstreamURL(t *testing.T) {
-	dir := t.TempDir()
-	cfg, err := loadConfig(dir)
-	if err != nil {
-		t.Fatalf("loadConfig: %v", err)
-	}
-	if cfg.NiomaURL != defaultNiomaURL || cfg.Port != defaultPort || cfg.BridgeToken != "" {
-		t.Fatalf("unexpected defaults: %+v", cfg)
-	}
-	cfg.BridgeToken = "tok"
-	cfg.NiomaURL = "http://127.0.0.1:17891/remote"
-	cfg.Port = 17900
-	cfg.Advertise = []string{"192.168.0.5"}
-	if err := cfg.save(dir); err != nil {
-		t.Fatalf("save: %v", err)
-	}
-	loaded, err := loadConfig(dir)
-	if err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	if loaded.BridgeToken != "tok" || loaded.Port != 17900 || len(loaded.Advertise) != 1 {
-		t.Fatalf("round trip mismatch: %+v", loaded)
-	}
-	url, err := loaded.upstreamURL("/pair")
-	if err != nil || !strings.HasSuffix(url, "/remote/pair") {
-		t.Fatalf("upstreamURL(/pair) = %q, %v", url, err)
-	}
-	bare := Config{NiomaURL: "http://127.0.0.1:17891"}
-	if url, err := bare.upstreamURL(""); err != nil || url != "http://127.0.0.1:17891/remote" {
-		t.Fatalf("upstreamURL default = %q, %v", url, err)
-	}
-	if _, err := (Config{NiomaURL: "ftp://host"}).upstreamURL(""); err == nil {
-		t.Fatal("expected invalid scheme error")
 	}
 }

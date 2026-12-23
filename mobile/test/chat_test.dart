@@ -8,6 +8,7 @@ import 'package:nioma_remote/src/models.dart';
 import 'package:nioma_remote/src/pages/new_conversation_page.dart';
 import 'package:nioma_remote/src/pages/task_detail_page.dart';
 import 'package:nioma_remote/src/conversation.dart';
+import 'package:nioma_remote/src/format.dart';
 import 'package:nioma_remote/src/notifications.dart';
 import 'package:nioma_remote/src/pages/conversation_page.dart';
 import 'package:nioma_remote/src/store.dart';
@@ -45,6 +46,9 @@ class FakeSession extends DesktopSession {
     String projectId,
     String content, {
     String? sessionId,
+    List<String> attachmentIds = const <String>[],
+    String? draftId,
+    String? requestId,
   }) async {
     submitted = '$projectId/$sessionId/$content';
     return sessionId ?? 'new';
@@ -156,7 +160,90 @@ class LiveSession extends FakeSession {
   }
 }
 
+class IdleHistorySession extends FakeSession {
+  int snapshots = 0;
+  int watches = 0;
+
+  @override
+  Future<ConversationDetail> conversation(String id) async {
+    snapshots++;
+    return ConversationDetail({
+      'session': summary,
+      'cursor': 'idle',
+      'turns': [
+        {
+          'input': '问题',
+          'text': List.generate(80, (i) => '段落 $i').join('\n\n'),
+          'status': 'done',
+        },
+      ],
+    });
+  }
+
+  @override
+  Future<ConversationDetail> watchConversation(
+    ConversationDetail previous,
+  ) async {
+    watches++;
+    return previous;
+  }
+}
+
+class StampedSession extends FakeSession {
+  static const stamp = 1766551200000;
+
+  @override
+  Future<ConversationDetail> conversation(String id) async =>
+      ConversationDetail({
+        'session': summary,
+        'turns': [
+          {
+            'id': 'r1',
+            'input': '问题一',
+            'text': '回复一',
+            'status': 'done',
+            'startedAt': stamp,
+          },
+        ],
+      });
+}
+
 void main() {
+  testWidgets('用户消息与回复都标注发送时间', (tester) async {
+    final session = StampedSession();
+    await tester.pumpWidget(
+      MaterialApp(home: ConversationPage(session: session, id: 's1')),
+    );
+    await tester.pump();
+    const stamp = StampedSession.stamp;
+    // 一条用户气泡 + 一条回复，各自标一次同一轮的发送时间。
+    expect(find.text(formatMessageTime(stamp)), findsNWidgets(2));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('空闲长回复使用游标并共享选择区域', (tester) async {
+    final session = IdleHistorySession();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConversationPage(session: session, id: 's1'),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    expect(session.snapshots, 1);
+    expect(session.watches, 1);
+    expect(find.byType(SelectionArea), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(SelectionArea),
+        matching: find.byType(EditableText),
+      ),
+      findsNothing,
+    );
+    expect(find.text('段落 79', findRichText: true), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'live updates replace a single turn and bind approval to the current session',
     (tester) async {

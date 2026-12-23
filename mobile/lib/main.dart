@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'src/notifications.dart';
 import 'package:flutter/material.dart';
 
@@ -9,6 +11,10 @@ void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const NiomaRemoteApp());
   listenForNotifications();
+  // 用户之前开启了及时提醒且通知仍启用：冷启动时恢复前台服务与轮询。
+  unawaited(
+    TimelyNotifications.instance.resumeIfNeeded(const SecureKeyValueStore()),
+  );
 }
 
 class NiomaRemoteApp extends StatelessWidget {

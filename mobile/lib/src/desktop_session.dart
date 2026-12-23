@@ -19,6 +19,14 @@ class DesktopSession {
   RemoteApiClient? _api;
   bool _disposed = false;
   Future<RemoteApiClient>? _opening;
+
+  /// 桌面在 `hello` 里声明的能力与上限；未连接前为 null。
+  RemoteHelloInfo? _hello;
+  RemoteHelloInfo? get hello => _hello;
+  bool get supportsAttachments => _hello?.supportsAttachments ?? false;
+  bool get supportsTurnChanges => _hello?.supportsTurnChanges ?? false;
+  RemoteAttachmentLimits? get attachmentLimits => _hello?.attachments;
+
   void dispose() {
     _disposed = true;
     _api?.close();
@@ -38,9 +46,11 @@ class DesktopSession {
         method: 'hello',
         timeout: const Duration(seconds: 6),
       );
-      if (asJsonMap(result)['protocolVersion'] != 1) {
+      final info = RemoteHelloInfo.fromJson(asJsonMap(result));
+      if (info.protocolVersion != 1) {
         throw const RemoteTransportException('无法确认电脑身份');
       }
+      _hello = info;
       if (_disposed) throw const RemoteTransportException('连接已关闭');
       return _api = client;
     } catch (_) {
@@ -53,6 +63,7 @@ class DesktopSession {
     String method, [
     Object? params,
     String? requestId,
+    Duration timeout = const Duration(seconds: 12),
   ]) async {
     if (_disposed) throw const RemoteTransportException('连接已关闭');
     final client =
@@ -65,6 +76,7 @@ class DesktopSession {
       method: method,
       params: params,
       requestId: requestId,
+      timeout: timeout,
     );
   }
 
@@ -111,15 +123,112 @@ class DesktopSession {
     String projectId,
     String content, {
     String? sessionId,
+    List<String> attachmentIds = const <String>[],
+    String? draftId,
+    String? requestId,
   }) async {
     final response = asJsonMap(
       await _rpc('sessions/send', {
         'projectId': projectId,
         'content': content,
         if (sessionId != null) 'sessionId': sessionId,
-      }),
+        if (attachmentIds.isNotEmpty) 'attachmentIds': attachmentIds,
+        if (draftId != null) 'draftId': draftId,
+      }, requestId),
     );
     return response['sessionId'] as String;
+  }
+
+  /* ------------------------------ 附件上传 ------------------------------ */
+
+  /// 开始一次分块上传：返回 uploadId、块大小与过期时间。
+  Future<AttachmentBeginResult> beginAttachment({
+    required String projectId,
+    required String name,
+    required int size,
+    String? mimeType,
+    String? sessionId,
+    String? draftId,
+  }) async {
+    final result = await _rpc('attachments/begin', {
+      'name': name,
+      'size': size,
+      'projectId': projectId,
+      if (mimeType != null && mimeType.isNotEmpty) 'mimeType': mimeType,
+      if (sessionId != null) 'sessionId': sessionId,
+      if (draftId != null) 'draftId': draftId,
+    });
+    return AttachmentBeginResult.fromJson(asJsonMap(result));
+  }
+
+  /// 上传一个分块（base64），返回桌面期望的下一个序号。
+  Future<int> uploadAttachmentChunk({
+    required String uploadId,
+    required int index,
+    required String dataBase64,
+  }) async {
+    final result = asJsonMap(
+      await _rpc('attachments/chunk', {
+        'uploadId': uploadId,
+        'index': index,
+        'data': dataBase64,
+      }, null, const Duration(seconds: 25)),
+    );
+    final next = result['nextIndex'];
+    return next is int ? next : index + 1;
+  }
+
+  /// 完成上传：桌面校验总长度与摘要后返回附件元信息。
+  Future<RemoteAttachmentInfo> finishAttachment({
+    required String uploadId,
+    String? sha256,
+  }) async {
+    final result = asJsonMap(
+      await _rpc('attachments/finish', {
+        'uploadId': uploadId,
+        if (sha256 != null && sha256.isNotEmpty) 'sha256': sha256,
+      }, null, const Duration(seconds: 25)),
+    );
+    return RemoteAttachmentInfo.fromJson(asJsonMap(result['attachment']));
+  }
+
+  Future<bool> abortAttachment(String uploadId) async {
+    final result = asJsonMap(
+      await _rpc('attachments/abort', {'uploadId': uploadId}),
+    );
+    return result['aborted'] == true;
+  }
+
+  /* ---------------------------- 按轮次改动 ---------------------------- */
+
+  /// 某一轮的改动列表与真实自动验收记录（能力 turn-changes）。
+  Future<TurnChanges> turnChanges({
+    required String sessionId,
+    required String turnId,
+    String? cursor,
+  }) async {
+    final result = await _rpc('changes/list', {
+      'sessionId': sessionId,
+      'turnId': turnId,
+      if (cursor != null) 'cursor': cursor,
+    });
+    return TurnChanges.fromJson(asJsonMap(result));
+  }
+
+  /// 单个改动文件的一段统一 Diff。
+  Future<ChangeDiffSegment> changeDiff({
+    required String sessionId,
+    required String turnId,
+    required String changeId,
+    String? cursor,
+  }) async {
+    final result = await _rpc('changes/get', {
+      'sessionId': sessionId,
+      'turnId': turnId,
+      'changeId': changeId,
+      if (cursor != null) 'cursor': cursor,
+    });
+    return ChangeDiffSegment.fromJson(asJsonMap(result));
   }
 
   Future<int> helloVersion() async {
@@ -161,6 +270,59 @@ class DesktopSession {
         .map((item) => RemoteProjectSummary.fromJson(asJsonMap(item)))
         .where((project) => project.id.isNotEmpty)
         .toList();
+  }
+
+  /// 重命名会话：只改显示名，返回桌面端保存后的标题（桌面会压空白并限长）。
+  Future<String> renameConversation(String sessionId, String title) async {
+    final result = await _rpc('sessions/rename', {
+      'sessionId': sessionId,
+      'title': title,
+    });
+    final saved = asJsonMap(result)['title'];
+    return saved is String && saved.isNotEmpty ? saved : title.trim();
+  }
+
+  /// 星标 / 取消星标会话：纯标记，不影响顺序与归档。
+  Future<void> setConversationStarred(String sessionId, bool starred) async {
+    await _rpc('sessions/setStarred', {
+      'sessionId': sessionId,
+      'starred': starred,
+    });
+  }
+
+  /// 归档 / 取消归档会话：只改分组标记，不删对话。
+  Future<void> setConversationArchived(
+    String sessionId,
+    bool archived,
+  ) async {
+    await _rpc('sessions/setArchived', {
+      'sessionId': sessionId,
+      'archived': archived,
+    });
+  }
+
+  /// 删除会话：桌面端把名下子会话一并移除（只删索引，磁盘记录保留）。
+  /// 返回真实被移除的会话 id（含级联子会话）。
+  Future<List<String>> removeConversation(String sessionId) async {
+    final result = await _rpc('sessions/remove', {'sessionId': sessionId});
+    final removed = asJsonMap(result)['removed'];
+    return [
+      if (removed is List)
+        for (final item in removed)
+          if (item is String) item,
+    ];
+  }
+
+  /// 重命名项目：只改显示名，返回更新后的项目摘要。
+  Future<RemoteProjectSummary> renameProject(
+    String projectId,
+    String name,
+  ) async {
+    final result = await _rpc('projects/rename', {
+      'projectId': projectId,
+      'name': name,
+    });
+    return RemoteProjectSummary.fromJson(asJsonMap(result));
   }
 
   Future<List<WorkerTask>> listTasks({String? projectId, int? limit}) async {

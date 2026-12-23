@@ -220,8 +220,11 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('书房 MacBook'), findsOneWidget);
-    expect(find.text('设备：杨杨的 Pixel 9'), findsOneWidget);
-    await tester.tap(find.byTooltip('修改名称'));
+    expect(find.text('移除本机档案'), findsNothing);
+    await tester.tap(find.byTooltip('管理电脑'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('设备：杨杨的 Pixel 9'), findsOneWidget);
+    await tester.tap(find.text('修改名称'));
     await tester.pumpAndSettle();
 
     final fields = tester

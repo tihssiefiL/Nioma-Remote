@@ -850,3 +850,330 @@ List<DesktopProfile> decodeProfiles(String? raw) {
   }
   return result;
 }
+
+/* --------------------------- 远程能力、附件与改动 --------------------------- */
+
+/// 桌面在 `hello` 里声明的附件上限（与桌面附件服务一致）。
+class RemoteAttachmentLimits {
+  final int maxPerTurn;
+  final int maxImageBytes;
+  final int maxFileBytes;
+  final int chunkSize;
+  final int uploadTtlMs;
+  final int maxPendingUploads;
+  final int maxPendingBytes;
+
+  const RemoteAttachmentLimits({
+    this.maxPerTurn = 8,
+    this.maxImageBytes = 10 * 1024 * 1024,
+    this.maxFileBytes = 20 * 1024 * 1024,
+    this.chunkSize = 128 * 1024,
+    this.uploadTtlMs = 10 * 60 * 1000,
+    this.maxPendingUploads = 8,
+    this.maxPendingBytes = 64 * 1024 * 1024,
+  });
+
+  static RemoteAttachmentLimits? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    final map = asJsonMap(raw);
+    final chunkSize = _asOptionalInt(map['chunkSize']);
+    if (chunkSize == null || chunkSize <= 0) return null;
+    return RemoteAttachmentLimits(
+      maxPerTurn: _asInt(map['maxPerTurn'], 8),
+      maxImageBytes: _asInt(map['maxImageBytes'], 10 * 1024 * 1024),
+      maxFileBytes: _asInt(map['maxFileBytes'], 20 * 1024 * 1024),
+      chunkSize: chunkSize,
+      uploadTtlMs: _asInt(map['uploadTtlMs'], 10 * 60 * 1000),
+      maxPendingUploads: _asInt(map['maxPendingUploads'], 8),
+      maxPendingBytes: _asInt(map['maxPendingBytes'], 64 * 1024 * 1024),
+    );
+  }
+}
+
+/// 桌面 `hello` 结果：协议版本、方法列表、显式能力标记与上限。
+class RemoteHelloInfo {
+  final int protocolVersion;
+  final List<String> methods;
+  final List<String> capabilities;
+  final RemoteAttachmentLimits? attachments;
+
+  const RemoteHelloInfo({
+    required this.protocolVersion,
+    this.methods = const <String>[],
+    this.capabilities = const <String>[],
+    this.attachments,
+  });
+
+  factory RemoteHelloInfo.fromJson(Map<String, dynamic> json) {
+    final limits = asJsonMap(json['limits']);
+    return RemoteHelloInfo(
+      protocolVersion: _asInt(json['protocolVersion']),
+      methods: _asStringList(json['methods']),
+      capabilities: _asStringList(json['capabilities']),
+      attachments: RemoteAttachmentLimits.tryParse(limits['attachments']),
+    );
+  }
+
+  bool has(String capability) => capabilities.contains(capability);
+
+  bool get supportsAttachments =>
+      has('attachments') &&
+      methods.contains('attachments/begin') &&
+      attachments != null;
+
+  bool get supportsTurnChanges =>
+      has('turn-changes') &&
+      methods.contains('changes/list') &&
+      methods.contains('changes/get');
+}
+
+/// 桌面附件元信息（历史消息与上传结果共用）：只有名称、类型与大小，不含正文。
+class RemoteAttachmentInfo {
+  final String id;
+  final String name;
+  final String mimeType;
+  final int size;
+  final String kind;
+  final String source;
+  final int createdAt;
+
+  const RemoteAttachmentInfo({
+    required this.id,
+    required this.name,
+    required this.mimeType,
+    required this.size,
+    this.kind = 'file',
+    this.source = 'upload',
+    this.createdAt = 0,
+  });
+
+  factory RemoteAttachmentInfo.fromJson(Map<String, dynamic> json) =>
+      RemoteAttachmentInfo(
+        id: _asString(json['id']),
+        name: _asString(json['name'], '附件'),
+        mimeType: _asString(json['mimeType'], 'application/octet-stream'),
+        size: _asInt(json['size']),
+        kind: _asString(json['kind'], 'file'),
+        source: _asString(json['source'], 'upload'),
+        createdAt: _asInt(json['createdAt']),
+      );
+
+  bool get isImage => kind == 'image';
+}
+
+/// 一轮改动的轻量摘要（手机在每轮回复下展示文件数与增删行数）。
+class TurnChangeSummary {
+  final String path;
+  final int? added;
+  final int? removed;
+  final bool isNew;
+  final bool hasDiff;
+  final bool diffTruncated;
+  final bool reverted;
+
+  const TurnChangeSummary({
+    required this.path,
+    this.added,
+    this.removed,
+    this.isNew = false,
+    this.hasDiff = false,
+    this.diffTruncated = false,
+    this.reverted = false,
+  });
+
+  factory TurnChangeSummary.fromJson(Map<String, dynamic> json) =>
+      TurnChangeSummary(
+        path: _asString(json['path']),
+        added: _asOptionalInt(json['added']),
+        removed: _asOptionalInt(json['removed']),
+        isNew: json['isNew'] == true,
+        hasDiff: json['hasDiff'] == true,
+        diffTruncated: json['diffTruncated'] == true,
+        reverted: json['reverted'] == true,
+      );
+}
+
+/// `changes/list` 返回的单个改动文件。
+class RemoteTurnChangeItem {
+  final String id;
+  final String path;
+  final String operation;
+  final int? added;
+  final int? removed;
+  final bool hasDiff;
+  final bool diffTruncated;
+  final bool reverted;
+
+  const RemoteTurnChangeItem({
+    required this.id,
+    required this.path,
+    this.operation = 'modified',
+    this.added,
+    this.removed,
+    this.hasDiff = false,
+    this.diffTruncated = false,
+    this.reverted = false,
+  });
+
+  factory RemoteTurnChangeItem.fromJson(Map<String, dynamic> json) =>
+      RemoteTurnChangeItem(
+        id: _asString(json['id']),
+        path: _asString(json['path']),
+        operation: _asString(json['operation'], 'modified'),
+        added: _asOptionalInt(json['added']),
+        removed: _asOptionalInt(json['removed']),
+        hasDiff: json['hasDiff'] == true,
+        diffTruncated: json['diffTruncated'] == true,
+        reverted: json['reverted'] == true,
+      );
+
+  String get operationLabel => switch (operation) {
+    'added' => '新增',
+    'deleted' => '删除',
+    _ => '修改',
+  };
+}
+
+/// 桌面真实自动验收记录（自动验收命令的工具步骤结果）。
+class RemoteVerificationItem {
+  final String command;
+  final String status;
+  final String? detail;
+
+  const RemoteVerificationItem({
+    required this.command,
+    required this.status,
+    this.detail,
+  });
+
+  factory RemoteVerificationItem.fromJson(Map<String, dynamic> json) =>
+      RemoteVerificationItem(
+        command: _asString(json['command'], '自动验收'),
+        status: _asString(json['status'], 'running'),
+        detail: json['detail'] is String && (json['detail'] as String).isNotEmpty
+            ? json['detail'] as String
+            : null,
+      );
+
+  String get statusLabel => switch (status) {
+    'passed' => '通过',
+    'failed' => '失败',
+    _ => '执行中',
+  };
+}
+
+/// `changes/list` 结果。
+class TurnChanges {
+  final String sessionId;
+  final String turnId;
+  final String status;
+  final List<RemoteTurnChangeItem> items;
+  final String? nextCursor;
+  final bool diffRecorded;
+  final List<RemoteVerificationItem> verification;
+  final String verificationStatus;
+
+  const TurnChanges({
+    required this.sessionId,
+    required this.turnId,
+    this.status = 'done',
+    this.items = const <RemoteTurnChangeItem>[],
+    this.nextCursor,
+    this.diffRecorded = false,
+    this.verification = const <RemoteVerificationItem>[],
+    this.verificationStatus = 'not_run',
+  });
+
+  factory TurnChanges.fromJson(Map<String, dynamic> json) {
+    final items = <RemoteTurnChangeItem>[];
+    for (final item in json['items'] as List? ?? const []) {
+      if (item is Map) items.add(RemoteTurnChangeItem.fromJson(asJsonMap(item)));
+    }
+    final checks = <RemoteVerificationItem>[];
+    for (final item in json['verification'] as List? ?? const []) {
+      if (item is Map) {
+        checks.add(RemoteVerificationItem.fromJson(asJsonMap(item)));
+      }
+    }
+    return TurnChanges(
+      sessionId: _asString(json['sessionId']),
+      turnId: _asString(json['turnId']),
+      status: _asString(json['status'], 'done'),
+      items: items,
+      nextCursor: json['nextCursor'] is String
+          ? json['nextCursor'] as String
+          : null,
+      diffRecorded: json['diffRecorded'] == true,
+      verification: checks,
+      verificationStatus: _asString(json['verificationStatus'], 'not_run'),
+    );
+  }
+}
+
+/// `changes/get` 返回的一段统一 Diff。
+class ChangeDiffSegment {
+  final String id;
+  final String path;
+  final String operation;
+  final int? added;
+  final int? removed;
+  final String diff;
+  final String? nextCursor;
+  final bool done;
+  final String? truncated;
+
+  const ChangeDiffSegment({
+    required this.id,
+    required this.path,
+    this.operation = 'modified',
+    this.added,
+    this.removed,
+    this.diff = '',
+    this.nextCursor,
+    this.done = true,
+    this.truncated,
+  });
+
+  factory ChangeDiffSegment.fromJson(Map<String, dynamic> json) =>
+      ChangeDiffSegment(
+        id: _asString(json['id']),
+        path: _asString(json['path']),
+        operation: _asString(json['operation'], 'modified'),
+        added: _asOptionalInt(json['added']),
+        removed: _asOptionalInt(json['removed']),
+        diff: _asString(json['diff']),
+        nextCursor: json['nextCursor'] is String
+            ? json['nextCursor'] as String
+            : null,
+        done: json['done'] == true,
+        truncated: json['truncated'] is String
+            ? json['truncated'] as String
+            : null,
+      );
+}
+
+String formatBytes(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+}
+
+/// `attachments/begin` 结果：上传 id、分块大小与过期时间。
+class AttachmentBeginResult {
+  final String uploadId;
+  final int chunkSize;
+  final int expiresAt;
+
+  const AttachmentBeginResult({
+    required this.uploadId,
+    required this.chunkSize,
+    required this.expiresAt,
+  });
+
+  factory AttachmentBeginResult.fromJson(Map<String, dynamic> json) =>
+      AttachmentBeginResult(
+        uploadId: _asString(json['uploadId']),
+        chunkSize: _asInt(json['chunkSize'], 128 * 1024),
+        expiresAt: _asInt(json['expiresAt']),
+      );
+}

@@ -7,7 +7,6 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
-    private var bridge: IrohBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -20,20 +19,17 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
-        val iroh = IrohBridge(applicationContext)
-        bridge = iroh
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
-            "com.nioma.remote/iroh",
+            "com.nioma.remote/timely",
         ).setMethodCallHandler { call, result ->
-            @Suppress("UNCHECKED_CAST")
-            val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
-            iroh.handle(
-                call.method,
-                args,
-                { value -> result.success(value) },
-                { code, message -> result.error(code, message, null) },
-            )
+            when (call.method) {
+                "isSupported" -> result.success(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                "isRunning" -> result.success(TimelyService.running)
+                "start" -> result.success(TimelyService.start(applicationContext))
+                "stop" -> result.success(TimelyService.stop(applicationContext))
+                else -> result.notImplemented()
+            }
         }
     }
 

@@ -1,3 +1,4 @@
+import 'conversation_cache.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'models.dart';
@@ -73,6 +74,9 @@ class ProfileRepository {
 
   Future<void> remove(String id) async {
     final list = await loadAll();
+    for(final profile in list.where((item)=>item.id==id)){
+      await ConversationCache(store,profile).remove();
+    }
     await store.write(storageKey, encodeProfiles(list.where((item) => item.id != id).toList()));
   }
 }
