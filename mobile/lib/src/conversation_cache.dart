@@ -1,3 +1,4 @@
+import 'attachment_cache.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -8,10 +9,12 @@ import 'desktop_session.dart';
 import 'models.dart';
 import 'store.dart';
 
-/// 仅存已打开对话的问答文本，索引和正文均走本机安全存储。
+/// 仅存已打开对话的问答文本与附件元信息，索引和正文均走本机安全存储。
 class ConversationCache {
   ConversationCache(this.store, DesktopProfile p)
-    : prefix = 'history_v1_${_hash([p.desktopFingerprint, p.id, p.pairedAt])}';
+    : _files = AttachmentCache(p),
+      prefix = 'history_v1_${_hash([p.desktopFingerprint, p.id, p.pairedAt])}';
+  final AttachmentCache _files;
   final KeyValueStore store;
   final String prefix;
   static String _hash(Object v) =>
@@ -54,7 +57,7 @@ class ConversationCache {
 
   static Future<String> _compress(
     Map<String, dynamic> summary,
-    List<Map<String, String>> turns,
+    List<Map<String, dynamic>> turns,
   ) => Isolate.run(
     () => base64Encode(
       gzip.encode(
@@ -74,7 +77,7 @@ class ConversationCache {
       'partial': c.running,
     };
     // 长会话优先保留最近完整轮次。
-    final turns = <Map<String, String>>[];
+    final turns = <Map<String, dynamic>>[];
     var chars = 0;
     for (final t in data.turns.reversed) {
       chars += t.input.length + t.text.length;
@@ -82,6 +85,20 @@ class ConversationCache {
       turns.add({
         'id': t.id,
         'input': t.input,
+        if (t.startedAt != null) 'startedAt': t.startedAt,
+        if (t.attachments.isNotEmpty)
+          'attachments': [
+            for (final a in t.attachments)
+              {
+                'id': a.id,
+                'name': a.name,
+                'size': a.size,
+                'mimeType': a.mimeType,
+                'kind': a.kind,
+                'source': a.source,
+                'createdAt': a.createdAt,
+              },
+          ],
         'text': t.text,
         'status': t.status == 'running' ? 'cached' : t.status,
       });
@@ -98,6 +115,7 @@ class ConversationCache {
   });
 
   Future<void> remove([String? id]) => _write(() async {
+    await _files.remove(id);
     final rows = await _index();
     for (final row in rows) {
       if (id == null || row['id'] == id) {

@@ -19,6 +19,7 @@ class SettingsPage extends StatefulWidget {
     super.key,
     this.repository,
     this.embedded = false,
+    this.active = true,
     this.activeProfileId,
     this.onOpenProfile,
     this.onProfilesChanged,
@@ -28,6 +29,7 @@ class SettingsPage extends StatefulWidget {
 
   /// 嵌入主界面底部「设置」tab 时不渲染自己的 AppBar 和浮动按钮。
   final bool embedded;
+  final bool active;
 
   /// 主界面当前电脑的 id，用于在电脑列表上标注「当前」。
   final String? activeProfileId;
@@ -110,6 +112,12 @@ class _SettingsPageState extends State<SettingsPage> {
     _repository =
         widget.repository ?? ProfileRepository(const SecureKeyValueStore());
     _reload();
+  }
+
+  @override
+  void didUpdateWidget(SettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) _reload();
   }
 
   Future<void> _reload() async {

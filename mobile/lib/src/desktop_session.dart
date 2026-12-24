@@ -1,3 +1,7 @@
+import 'attachment_cache.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'api_client.dart';
 import 'conversation.dart';
 import 'models.dart';
@@ -5,7 +9,9 @@ import 'signing.dart';
 
 /// 一个已配对桌面的会话封装：把协议 RPC 映射成业务方法（任务、审批、项目）。
 class DesktopSession {
-  DesktopSession(this.profile, {this.clientFactory});
+  DesktopSession(this.profile, {this.clientFactory, AttachmentCache? cache})
+    : _files = cache ?? AttachmentCache(profile);
+  final AttachmentCache _files;
   final RemoteApiClient Function(BridgeEndpoint)? clientFactory;
 
   DesktopProfile profile;
@@ -29,6 +35,7 @@ class DesktopSession {
 
   void dispose() {
     _disposed = true;
+    _recentFiles.clear();
     _api?.close();
   }
 
@@ -136,7 +143,82 @@ class DesktopSession {
         if (draftId != null) 'draftId': draftId,
       }, requestId),
     );
-    return response['sessionId'] as String;
+    final id = response['sessionId'] as String;
+    // 新会话的草稿附件落盘后会换 ID，按发送结果的会话、轮次与附件顺序关联。
+    final run = response['runId'];
+    if (run is String && run.isNotEmpty) {
+      for (final (index, key) in attachmentIds.indexed) {
+        final bytes = _recentFiles.remove(('upload', key, 0));
+        if (bytes != null) {
+          _recentFiles[(id, run, index)] = bytes;
+          await _files.save(id, run, index, bytes);
+        }
+      }
+    }
+    return id;
+  }
+
+  final _recentFiles = <(String, String, int), Uint8List>{};
+
+  void rememberUpload(String id, Uint8List bytes) {
+    if (_disposed) return;
+    _recentFiles[('upload', id, 0)] = bytes;
+    var size = _recentFiles.values.fold<int>(0, (n, b) => n + b.length);
+    while (size > 32 * 1024 * 1024 || _recentFiles.length > 24) {
+      size -= _recentFiles.remove(_recentFiles.keys.first)!.length;
+    }
+  }
+
+  Future<Uint8List> readAttachment(
+    String sessionId,
+    String turnId,
+    int index,
+    RemoteAttachmentInfo item, {
+    required bool Function() cancelled,
+    required void Function(double) progress,
+  }) async {
+    if (item.size <= 0 || item.size > 20 * 1024 * 1024) {
+      throw const FormatException('文件大小无效');
+    }
+    final local =
+        _recentFiles[(sessionId, turnId, index)] ??
+        await _files.read(sessionId, turnId, index, item.size);
+    if (local != null && local.length == item.size) return local;
+    final bytes = Uint8List(item.size);
+    var offset = 0;
+    while (offset < item.size) {
+      if (cancelled()) throw const RemoteTransportException('已取消');
+      // 桌面升级后底层连接可能已恢复，但首次 hello 的能力列表仍是旧的。
+      final Map<String, dynamic> result;
+      try {
+        result = asJsonMap(
+          await _rpc('attachments/read', {
+            'sessionId': sessionId,
+            'turnId': turnId,
+            'attachmentId': item.id,
+            'offset': offset,
+          }),
+        );
+      } on RemoteApiException catch (e) {
+        if (e.code != 'REMOTE_METHOD_UNKNOWN') rethrow;
+        throw const RemoteApiException(
+          'REMOTE_METHOD_UNKNOWN',
+          '当前连接的电脑不支持读取历史附件，请更新并重启电脑端 Nioma 后重试',
+        );
+      }
+      final chunk = base64Decode(result['data'] as String);
+      if (result['offset'] != offset ||
+          result['size'] != item.size ||
+          chunk.isEmpty ||
+          offset + chunk.length > item.size) {
+        throw const FormatException('附件内容不完整，请重试');
+      }
+      bytes.setRange(offset, offset + chunk.length, chunk);
+      offset += chunk.length;
+      progress(offset / item.size);
+    }
+    await _files.save(sessionId, turnId, index, bytes);
+    return bytes;
   }
 
   /* ------------------------------ 附件上传 ------------------------------ */
@@ -168,11 +250,12 @@ class DesktopSession {
     required String dataBase64,
   }) async {
     final result = asJsonMap(
-      await _rpc('attachments/chunk', {
-        'uploadId': uploadId,
-        'index': index,
-        'data': dataBase64,
-      }, null, const Duration(seconds: 25)),
+      await _rpc(
+        'attachments/chunk',
+        {'uploadId': uploadId, 'index': index, 'data': dataBase64},
+        null,
+        const Duration(seconds: 25),
+      ),
     );
     final next = result['nextIndex'];
     return next is int ? next : index + 1;
@@ -184,10 +267,15 @@ class DesktopSession {
     String? sha256,
   }) async {
     final result = asJsonMap(
-      await _rpc('attachments/finish', {
-        'uploadId': uploadId,
-        if (sha256 != null && sha256.isNotEmpty) 'sha256': sha256,
-      }, null, const Duration(seconds: 25)),
+      await _rpc(
+        'attachments/finish',
+        {
+          'uploadId': uploadId,
+          if (sha256 != null && sha256.isNotEmpty) 'sha256': sha256,
+        },
+        null,
+        const Duration(seconds: 25),
+      ),
     );
     return RemoteAttachmentInfo.fromJson(asJsonMap(result['attachment']));
   }
@@ -291,10 +379,7 @@ class DesktopSession {
   }
 
   /// 归档 / 取消归档会话：只改分组标记，不删对话。
-  Future<void> setConversationArchived(
-    String sessionId,
-    bool archived,
-  ) async {
+  Future<void> setConversationArchived(String sessionId, bool archived) async {
     await _rpc('sessions/setArchived', {
       'sessionId': sessionId,
       'archived': archived,

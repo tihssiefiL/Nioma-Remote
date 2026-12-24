@@ -525,11 +525,13 @@ void main() {
     });
 
     testWidgets('history attachments show name, type and size', (tester) async {
+      int? opened;
       await tester.pumpWidget(
-        const MaterialApp(
+        MaterialApp(
           home: Scaffold(
             body: HistoryAttachments(
-              items: [
+              onOpen: (index) => opened = index,
+              items: const [
                 RemoteAttachmentInfo(
                   id: 'a1',
                   name: '截图.png',
@@ -543,6 +545,8 @@ void main() {
         ),
       );
       expect(find.text('截图.png'), findsOneWidget);
+      await tester.tap(find.text('截图.png'));
+      expect(opened, 0);
       expect(find.textContaining('PNG'), findsOneWidget);
       expect(find.textContaining('KB'), findsOneWidget);
     });

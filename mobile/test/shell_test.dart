@@ -1,3 +1,5 @@
+import 'package:flutter/services.dart';
+import 'package:nioma_remote/src/iroh_net.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nioma_remote/src/conversation.dart';
@@ -91,6 +93,25 @@ void main() {
     addTearDown(tester.view.reset);
 
     final profile = sampleProfile();
+    const channel = MethodChannel('com.nioma.remote/iroh');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var disconnected = false;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'disconnect') disconnected = true;
+      if (call.method == 'path') {
+        return {
+          'mode': 'relay',
+          'addr': 'https://relay.example',
+          'rttMs': 42,
+          'elapsedSeconds': 75,
+        };
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await IrohNet.connect(profile.selectedEndpoint!.endpointId, 'ticket');
+    expect(IrohNet.compactPath({'mode': 'direct', 'rttMs': 8}), '直连 · 8ms');
+
     final repo = ProfileRepository(MemoryKeyValueStore());
     await repo.save(profile);
     final session = ShellFakeSession(profile);
@@ -132,10 +153,20 @@ void main() {
     expect(find.text('当前'), findsOneWidget);
 
     await tester.tap(find.text('工作台').last);
+    await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
     await tester.tap(find.text('调试电脑'));
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
     expect(find.text('选择电脑'), findsOneWidget);
+    expect(find.text('中继 · 42ms'), findsWidgets);
+    expect(find.textContaining('https://relay.example'), findsOneWidget);
+    // 线路快照的 75 秒不代表应用层已在线的时长。
+    expect(find.textContaining('已连接  00:00:'), findsOneWidget);
+    expect(find.textContaining('0:01:15'), findsNothing);
+    await tester.tap(find.text('重新连接'));
+    await tester.pumpAndSettle();
+    expect(disconnected, isTrue);
+    expect(find.textContaining('https://relay.example'), findsNothing);
     await tester.tapAt(const Offset(10, 10));
     await tester.pump(const Duration(milliseconds: 300));
 

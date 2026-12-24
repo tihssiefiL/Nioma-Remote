@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'src/pages/home_page.dart';
 import 'src/store.dart';
 import 'src/theme.dart';
+import 'src/widgets/launch_splash.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -31,6 +32,7 @@ class NiomaRemoteApp extends StatelessWidget {
       theme: buildAppTheme(Brightness.light),
       darkTheme: buildAppTheme(Brightness.dark),
       themeMode: ThemeMode.system,
+      builder: (_, child) => LaunchSplash(child: child!),
       home: home ?? HomePage(repository: repository),
     );
   }

@@ -455,7 +455,8 @@ class AskUserQuestion {
       question: _asString(json['question']),
       options: options,
       multiple: json['multiple'] == true,
-      allowCustom: json['allowCustom'] == true,
+      // 与桌面端一致，协议省略该字段表示允许自定义回答。
+      allowCustom: json['allowCustom'] != false,
     );
   }
 }

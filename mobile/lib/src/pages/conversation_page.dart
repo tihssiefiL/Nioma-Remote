@@ -16,6 +16,7 @@ import '../desktop_session.dart';
 import '../widgets/error_banner.dart';
 import '../widgets/chat_composer.dart';
 import 'turn_changes_page.dart';
+import 'attachment_page.dart';
 
 class ConversationPage extends StatefulWidget {
   const ConversationPage({
@@ -544,7 +545,22 @@ class _ConversationPageState extends State<ConversationPage>
         if (turn.attachments.isNotEmpty)
           Align(
             alignment: Alignment.centerRight,
-            child: HistoryAttachments(items: turn.attachments),
+            child: HistoryAttachments(
+              items: turn.attachments,
+              onOpen: (index) {
+                Navigator.of(this.context).push(
+                  MaterialPageRoute(
+                    builder: (_) => AttachmentPage(
+                      item: turn.attachments[index],
+                      session: widget.session,
+                      sessionId: widget.id,
+                      turnId: turn.id,
+                      index: index,
+                    ),
+                  ),
+                );
+              },
+            ),
           ),
         _TurnActivity(key: ValueKey(turn.id), turn: turn),
         if (turn.text.isNotEmpty) ...[

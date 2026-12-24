@@ -3,13 +3,17 @@ import 'models.dart';
 class Conversation {
   final String id, projectId, title;
   final String? workerTaskId, lastRunId, pendingInteractionId;
+
   /// `lastRunId` 对应轮次的真实终态（run-status 能力）；旧版电脑为 null。
   final String? lastRunStatus;
   final bool running;
+
   /// 星标标记：纯标记，不影响顺序与归档。
   final bool starred;
+
   /// 最后一次活动时间；缺省归档按它算 30 天自动归档。
   final int updatedAt;
+
   /// 归档三态（与桌面存储同口径）：true 手动归档，false 手动取消归档，
   /// 缺省走 30 天自动规则。判定统一走 session_archive.dart 的
   /// [isConversationArchived]。
@@ -54,6 +58,7 @@ class ConversationStep {
 
 class ConversationTurn {
   final String id, input, text, status, thinking, phase;
+
   /// 本轮开始时间（epoch ms）；旧版电脑不返回，缺省时不标时间。
   final int? startedAt;
   final List<ConversationStep> steps;
@@ -63,6 +68,7 @@ class ConversationTurn {
   ConversationTurn(
     Map<String, dynamic> data, {
     String? originalInput,
+    List<RemoteAttachmentInfo>? originalAttachments,
     int? originalStartedAt,
   }) : id = data['id'] as String? ?? '',
        input = originalInput ?? data['input'] as String,
@@ -71,22 +77,24 @@ class ConversationTurn {
        thinking = data['thinking'] as String? ?? '',
        phase = data['phase'] as String? ?? '',
        startedAt = data['startedAt'] as int? ?? originalStartedAt,
-      steps = [
-        for (final step in data['steps'] as List? ?? const [])
-          ConversationStep(asJsonMap(step)),
-      ],
-      decisions = [
-        for (final item in data['decisions'] as List? ?? const [])
-          '${item["title"]} · ${item["approved"] == true ? "已批准" : "已拒绝"}',
-      ],
-      attachments = [
-        for (final item in data['attachments'] as List? ?? const [])
-          if (item is Map) RemoteAttachmentInfo.fromJson(asJsonMap(item)),
-      ],
-      changes = [
-        for (final item in data['changes'] as List? ?? const [])
-          if (item is Map) TurnChangeSummary.fromJson(asJsonMap(item)),
-      ];
+       steps = [
+         for (final step in data['steps'] as List? ?? const [])
+           ConversationStep(asJsonMap(step)),
+       ],
+       decisions = [
+         for (final item in data['decisions'] as List? ?? const [])
+           '${item["title"]} · ${item["approved"] == true ? "已批准" : "已拒绝"}',
+       ],
+       attachments =
+           originalAttachments ??
+           [
+             for (final item in data['attachments'] as List? ?? const [])
+               if (item is Map) RemoteAttachmentInfo.fromJson(asJsonMap(item)),
+           ],
+       changes = [
+         for (final item in data['changes'] as List? ?? const [])
+           if (item is Map) TurnChangeSummary.fromJson(asJsonMap(item)),
+       ];
 
   int get addedLines => changes.fold(0, (sum, item) => sum + (item.added ?? 0));
   int get removedLines =>
@@ -129,6 +137,7 @@ class ConversationDetail {
       ConversationTurn(
         update,
         originalInput: last.input,
+        originalAttachments: last.attachments,
         originalStartedAt: last.startedAt,
       ),
     ];

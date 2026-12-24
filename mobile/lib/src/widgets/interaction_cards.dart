@@ -78,7 +78,9 @@ class _AskUserCardState extends State<AskUserCard> {
 
   List<String> _answerFor(AskUserQuestion question) {
     final row = [...(_selected[question.id] ?? const <String>[])];
-    final extra = _controller(question.id).text.trim();
+    final extra = question.allowCustom
+        ? _controller(question.id).text.trim()
+        : '';
     if (extra.isNotEmpty && !row.contains(extra)) row.add(extra);
     return row;
   }
@@ -144,9 +146,7 @@ class _AskUserCardState extends State<AskUserCard> {
       ),
     );
     if (confirmed != true) return;
-    await _submit([
-      for (final _ in widget.entry.questions) const <String>[],
-    ]);
+    await _submit([for (final _ in widget.entry.questions) const <String>[]]);
   }
 
   @override
@@ -192,14 +192,45 @@ class _AskUserCardState extends State<AskUserCard> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (question.header.isNotEmpty)
-                      Text(
-                        question.header,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: scheme.outline,
+                    Row(
+                      children: [
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: question.multiple
+                                ? scheme.tertiaryContainer
+                                : scheme.primaryContainer,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            child: Text(
+                              question.options.isEmpty
+                                  ? '填写'
+                                  : question.multiple
+                                  ? '多选'
+                                  : '单选',
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                fontWeight: FontWeight.w600,
+                                color: question.multiple
+                                    ? scheme.onTertiaryContainer
+                                    : scheme.onPrimaryContainer,
+                              ),
+                            ),
+                          ),
                         ),
-                      ),
-                    const SizedBox(height: 2),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            question.header,
+                            style: theme.textTheme.titleSmall,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
                     Text(question.question, style: theme.textTheme.bodyMedium),
                     if (question.options.isNotEmpty)
                       Padding(
@@ -210,6 +241,19 @@ class _AskUserCardState extends State<AskUserCard> {
                           children: [
                             for (final option in question.options)
                               FilterChip(
+                                showCheckmark: false,
+                                avatar: Icon(
+                                  question.multiple
+                                      ? ((_selected[question.id] ?? const [])
+                                                .contains(option.label)
+                                            ? Icons.check_box
+                                            : Icons.check_box_outline_blank)
+                                      : ((_selected[question.id] ?? const [])
+                                                .contains(option.label)
+                                            ? Icons.radio_button_checked
+                                            : Icons.radio_button_unchecked),
+                                  size: 18,
+                                ),
                                 label: Text(option.label),
                                 tooltip: option.description,
                                 selected: (_selected[question.id] ?? const [])
@@ -221,16 +265,21 @@ class _AskUserCardState extends State<AskUserCard> {
                           ],
                         ),
                       ),
-                    if (question.allowCustom ||
-                        (question.options.isEmpty && question.allowCustom))
+                    if (question.allowCustom)
                       Padding(
                         padding: const EdgeInsets.only(top: 6),
                         child: TextField(
                           controller: _controller(question.id),
                           enabled: !_busy,
-                          decoration: const InputDecoration(
+                          minLines: 1,
+                          maxLines: 5,
+                          keyboardType: TextInputType.multiline,
+                          decoration: InputDecoration(
+                            border: const OutlineInputBorder(),
                             isDense: true,
-                            hintText: '补充回答（可选）',
+                            labelText: question.options.isEmpty
+                                ? '输入你的回答'
+                                : '自定义回答（可选）',
                           ),
                         ),
                       ),
@@ -354,11 +403,7 @@ class _PlanCardState extends State<PlanCard> {
             const SizedBox(height: 8),
             Text(entry.goal, style: theme.textTheme.bodyMedium),
             if (entry.steps.isNotEmpty)
-              _PlanSection(
-                title: '步骤',
-                ordered: true,
-                lines: entry.steps,
-              ),
+              _PlanSection(title: '步骤', ordered: true, lines: entry.steps),
             if (entry.scope.isNotEmpty)
               _PlanSection(title: '涉及范围', lines: entry.scope),
             if (entry.verification.isNotEmpty)

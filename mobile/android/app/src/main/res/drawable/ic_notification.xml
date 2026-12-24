@@ -1,3 +1,15 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
-    <path android:fillColor="#FFFFFFFF" android:pathData="M4,3H20Q22,3 22,5V16Q22,18 20,18H10L4,22V18Q2,18 2,16V5Q2,3 4,3ZM6,8V10H18V8ZM6,12V14H14V12Z" android:fillType="evenOdd"/>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="70"
+    android:viewportHeight="70">
+    <!-- Nioma 标志的三段轮廓，保留透明背景供系统着色。 -->
+    <group android:translateX="-15" android:translateY="-15">
+        <path android:fillColor="#FFFFFFFF"
+            android:pathData="M22,33Q22,21 34,21H36C41,21 43,23 46,28L78,68Q78,79 66,79H64C59,79 57,77 54,72Z" />
+        <path android:fillColor="#FFFFFFFF"
+            android:pathData="M22,79V33Q22,21 34,21H36Q43,21 47.8,30.5C42,26.8 38,29.8 38,36.5V66Q38,79 22,79Z" />
+        <path android:fillColor="#FFFFFFFF"
+            android:pathData="M78,21V67Q78,79 66,79H64Q57,79 52.2,69.5C58,73.2 62,70.2 62,63.5V34Q62,21 78,21Z" />
+    </group>
 </vector>

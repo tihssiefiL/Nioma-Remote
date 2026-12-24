@@ -163,7 +163,9 @@ class AttachmentUploader {
           clearError: true,
         ),
       );
-      final chunkSize = begin.chunkSize > 0 ? begin.chunkSize : limits.chunkSize;
+      final chunkSize = begin.chunkSize > 0
+          ? begin.chunkSize
+          : limits.chunkSize;
       var index = 0;
       for (var offset = 0; offset < bytes.length; offset += chunkSize) {
         if (_canceled.contains(item.localId)) {
@@ -196,6 +198,7 @@ class AttachmentUploader {
         uploadId: begin.uploadId,
         sha256: digest,
       );
+      session.rememberUpload(info.id, bytes);
       return _emit(
         current.copyWith(
           state: AttachmentState.uploaded,

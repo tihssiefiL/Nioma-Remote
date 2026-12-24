@@ -329,6 +329,9 @@ void interactionTests() {
     );
     await tester.pumpAndSettle();
     expect(find.text('用哪个框架？'), findsOneWidget);
+    expect(find.text('单选'), findsOneWidget);
+    expect(find.byIcon(Icons.radio_button_unchecked), findsNWidgets(2));
+    expect(find.byType(TextField), findsOneWidget);
 
     await tester.tap(find.text('React'));
     await tester.enterText(find.byType(TextField).last, '要暗色主题');
@@ -340,6 +343,61 @@ void interactionTests() {
     expect(gotAnswers, [
       ['React'],
       ['要暗色主题'],
+    ]);
+  });
+
+  testWidgets('默认支持输入，多选能同时提交选项和补充内容', (tester) async {
+    final entry = RemoteInteractionEntry.fromJson({
+      'id': 'ask',
+      'kind': 'ask_user',
+      'sessionId': 's1',
+      'runId': 'r',
+      'projectId': 'p',
+      'expiresAt': DateTime.now()
+          .add(const Duration(minutes: 2))
+          .millisecondsSinceEpoch,
+      'questions': [
+        {'id': 'a', 'question': '说明需求'},
+        {
+          'id': 'b',
+          'question': '选择平台',
+          'multiple': true,
+          'options': [
+            {'label': 'Android'},
+            {'label': 'iOS'},
+          ],
+        },
+      ],
+    });
+    List<List<String>>? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: InteractionCard(
+              entry: entry,
+              onRespond: (_, {answers, feedback}) async {
+                result = answers;
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('多选'), findsOneWidget);
+    expect(find.byIcon(Icons.check_box_outline_blank), findsNWidgets(2));
+    await tester.enterText(find.byType(TextField).first, ' 第一行\n第二行 ');
+    await tester.tap(find.text('Android'));
+    await tester.tap(find.text('iOS'));
+    await tester.pump();
+    expect(find.byIcon(Icons.check_box), findsNWidgets(2));
+    await tester.enterText(find.byType(TextField).last, '桌面');
+    await tester.ensureVisible(find.text('提交回答'));
+    await tester.tap(find.text('提交回答'));
+    await tester.pumpAndSettle();
+    expect(result, [
+      ['第一行\n第二行'],
+      ['Android', 'iOS', '桌面'],
     ]);
   });
 

@@ -1,10 +1,15 @@
 package com.nioma.nioma_remote
 
+import android.content.Intent
+import androidx.core.content.FileProvider
+import java.io.File
 import android.os.Build
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+
+class AttachmentProvider : FileProvider()
 
 class MainActivity : FlutterActivity() {
 
@@ -15,6 +20,19 @@ class MainActivity : FlutterActivity() {
             "com.nioma.remote/device",
         ).setMethodCallHandler { call, result ->
             when (call.method) {
+                "openAttachment" -> {
+                    try {
+                        val file = File(requireNotNull(call.argument<String>("path")))
+                        val uri = FileProvider.getUriForFile(this, "$packageName.attachments", file)
+                        val view = Intent(Intent.ACTION_VIEW)
+                            .setDataAndType(uri, call.argument<String>("mime") ?: "*/*")
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        startActivity(Intent.createChooser(view, "打开附件"))
+                        result.success(null)
+                    } catch (_: Exception) {
+                        result.error("OPEN_FAILED", "无法打开附件", null)
+                    }
+                }
                 "getDeviceInfo" -> result.success(deviceInfo())
                 else -> result.notImplemented()
             }

@@ -14,6 +14,7 @@ import '../session_archive.dart';
 import '../store.dart';
 import '../widgets/error_banner.dart';
 import '../widgets/grouped_list.dart';
+import '../widgets/mobile_navigation.dart';
 import '../widgets/interaction_cards.dart';
 import '../widgets/rename_dialog.dart';
 import 'conversation_page.dart';
@@ -86,7 +87,42 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
   String? _projectFilter;
   Future<void>? _inflight;
   Timer? _timer;
+  final _link = ValueNotifier<(String, Map<String, dynamic>?)>(('连接中', null));
+  // 按应用层在线周期计时，QUIC 自动换路或透明重建不影响用户看到的时长。
+  Stopwatch? _online;
+  bool _sheetOpen = false;
+  bool _reconnecting = false;
+  String get _endpoint => _profile.selectedEndpoint?.endpointId ?? '';
+
+  Future<void> _reconnect() async {
+    if (_reconnecting || !mounted) return;
+    _reconnecting = true;
+    _online = null;
+    _link.value = ('重连中', null);
+    try {
+      await _inflight;
+      if (!mounted) return;
+      await IrohNet.disconnect(_endpoint);
+      if (mounted) await _refresh();
+    } finally {
+      _reconnecting = false;
+      if (mounted) _updateLink();
+    }
+  }
+
+  void _updateLink() {
+    if (_reconnecting) return;
+    if (_error == null) {
+      _online ??= Stopwatch()..start();
+    } else {
+      _online = null;
+    }
+    final path = _error == null ? IrohNet.currentPath(_endpoint) : null;
+    _link.value = (_error != null ? '已断开' : IrohNet.compactPath(path), path);
+  }
+
   int _tabIndex = 0;
+
   /// 是否在归档视图（与电脑端侧栏的归档入口同一套）：归档会话单独一页显示。
   bool _archiveView = false;
   String? _lastSignature;
@@ -117,6 +153,7 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
   @override
   void didUpdateWidget(DesktopPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.profile.id != oldWidget.profile.id) _online = null;
     if (widget.profile.id != oldWidget.profile.id ||
         widget.profile.label != oldWidget.profile.label ||
         widget.profile.deviceName != oldWidget.profile.deviceName) {
@@ -170,7 +207,9 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
       if (!mounted) return;
       // 被其他页面盖住时不轮询，避免对话页里每 3 秒触发一次主界面刷新。
       final route = ModalRoute.of(context);
-      if (route != null && !route.isCurrent) return;
+      if (_reconnecting || (route != null && !route.isCurrent && !_sheetOpen)) {
+        return;
+      }
       _refresh();
     });
   }
@@ -193,6 +232,7 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     _workbenchScroll.dispose();
     _sessionsScroll.dispose();
     tappedNotification.removeListener(_onTap);
+    _link.dispose();
     _session.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -201,7 +241,11 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
   Future<void> _refresh() {
     final existing = _inflight;
     if (existing != null) return existing;
-    final future = _doRefresh().whenComplete(() => _inflight = null);
+    if (_error != null) _link.value = ('重连中', null);
+    final future = _doRefresh().whenComplete(() {
+      _inflight = null;
+      if (mounted) _updateLink();
+    });
     _inflight = future;
     return future;
   }
@@ -540,40 +584,49 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     final profiles = widget.profiles.isEmpty
         ? <DesktopProfile>[widget.profile]
         : widget.profiles;
+    _sheetOpen = true;
     final chosen = await showModalBottomSheet<DesktopProfile>(
       context: context,
       showDragHandle: true,
       builder: (ctx) {
         return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 20, 2),
-                child: Text(
-                  '选择电脑',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ValueListenableBuilder<(String, Map<String, dynamic>?)>(
+                  valueListenable: _link,
+                  builder: (_, link, _) => _connectionDetails(link.$1, link.$2),
+                ),
+                const Divider(height: 24),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 2),
+                  child: Text(
+                    '选择电脑',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-                child: Text(
-                  '切换电脑不会丢失各电脑会话的草稿。',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                  child: Text(
+                    '切换电脑不会丢失各电脑会话的草稿。',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
-              ),
-              for (final profile in profiles) _computerTile(context, profile),
-              const SizedBox(height: 6),
-            ],
+                for (final profile in profiles) _computerTile(context, profile),
+                const SizedBox(height: 6),
+              ],
+            ),
           ),
         );
       },
     );
+    _sheetOpen = false;
     if (chosen == null || !mounted) return;
     if (chosen.id == _profile.id) return;
     await widget.onSwitchProfile(chosen);
@@ -615,9 +668,7 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
         ],
       ),
       subtitle: Text(
-        active
-            ? '${IrohNet.pathLabel(profile.selectedEndpoint?.endpointId ?? '')} · ${profile.deviceName}'
-            : '设备：${profile.deviceName}',
+        active ? profile.deviceName : '设备：${profile.deviceName}',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
@@ -628,11 +679,42 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     );
   }
 
-  Color _pathDotColor() {
-    final path = IrohNet.pathLabel(_profile.selectedEndpoint?.endpointId ?? '');
-    if (path.startsWith('直连')) return const Color(0xFF2E7D32);
-    if (path.startsWith('中继')) return const Color(0xFFB45309);
-    return const Color(0xFF9AA0A6);
+  Widget _connectionDetails(String status, Map<String, dynamic>? path) {
+    final online = _online;
+    final address = path?['addr'];
+    final busy = status == '重连中' || status == '连接中';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '连接详情',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              TextButton.icon(
+                onPressed: busy ? null : _reconnect,
+                icon: busy
+                    ? const SizedBox.square(
+                        dimension: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh, size: 18),
+                label: Text(busy ? status : '重新连接'),
+              ),
+            ],
+          ),
+          Text(status, style: Theme.of(context).textTheme.titleSmall),
+          if (address is String && address.isNotEmpty)
+            Text("${path?['mode'] == 'relay' ? '中继地址' : '直连地址'}  $address"),
+          if (online != null && !busy) _OnlineDuration(online),
+        ],
+      ),
+    );
   }
 
   @override
@@ -647,46 +729,26 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-                child: ErrorBanner(message: _error!, onRetry: _refresh),
+                child: ErrorBanner(message: _error!, onRetry: _reconnect),
               ),
             if (_fromCache && _tabIndex != 2)
               const InfoBanner(message: '当前显示本机缓存的会话，连接后自动更新。'),
-            Expanded(child: _buildTabBody(context)),
+            Expanded(
+              child: TabTransition(index: _tabIndex, builder: _buildTabBody),
+            ),
           ],
         ),
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tabIndex,
-        onDestinationSelected: (index) => setState(() {
-          _tabIndex = index;
-          // 离开「会话」tab 就退回最近列表：下次进来不该停在旧归档视图。
-          if (index != 1) _archiveView = false;
-        }),
-        destinations: [
-          NavigationDestination(
-            icon: Badge(
-              isLabelVisible: _interactions.isNotEmpty,
-              label: Text('${_interactions.length}'),
-              child: const Icon(Icons.grid_view_outlined),
-            ),
-            selectedIcon: Badge(
-              isLabelVisible: _interactions.isNotEmpty,
-              label: Text('${_interactions.length}'),
-              child: const Icon(Icons.grid_view_rounded),
-            ),
-            label: '工作台',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.chat_bubble_outline),
-            selectedIcon: Icon(Icons.chat_bubble_rounded),
-            label: '会话',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.settings_outlined),
-            selectedIcon: Icon(Icons.settings),
-            label: '设置',
-          ),
-        ],
+      bottomNavigationBar: MobileNavigation(
+        index: _tabIndex,
+        pending: _interactions.length,
+        onSelect: (index) {
+          if (index == _tabIndex) return;
+          setState(() {
+            _tabIndex = index;
+            if (index != 1) _archiveView = false;
+          });
+        },
       ),
     );
   }
@@ -746,22 +808,64 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: _pathDotColor(),
-                ),
-              ),
-              const SizedBox(width: 6),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 96),
-                child: Text(
-                  _profile.label,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelLarge,
-                ),
+              ValueListenableBuilder<(String, Map<String, dynamic>?)>(
+                valueListenable: _link,
+                builder: (_, link, _) {
+                  final status = link.$1;
+                  final busy = status == '重连中' || status == '连接中';
+                  final color = status == '已断开'
+                      ? theme.colorScheme.error
+                      : busy
+                      ? Colors.orange
+                      : status.startsWith('直连')
+                      ? Colors.green
+                      : status.startsWith('中继')
+                      ? Colors.blue
+                      : theme.colorScheme.primary;
+                  return Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (busy)
+                        SizedBox.square(
+                          dimension: 10,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.5,
+                            color: color,
+                          ),
+                        )
+                      else
+                        Icon(Icons.circle, size: 8, color: color),
+                      const SizedBox(width: 6),
+                      SizedBox(
+                        width: (MediaQuery.sizeOf(context).width - 240).clamp(
+                          76.0,
+                          120.0,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _profile.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelLarge,
+                            ),
+                            FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                status,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
               Icon(
                 Icons.keyboard_arrow_down_rounded,
@@ -775,14 +879,15 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildTabBody(BuildContext context) {
-    switch (_tabIndex) {
+  Widget _buildTabBody(BuildContext context, int index) {
+    switch (index) {
       case 1:
         return _buildSessionsTab(context);
       case 2:
         return SettingsPage(
           repository: widget.repository,
           embedded: true,
+          active: _tabIndex == 2,
           activeProfileId: _profile.id,
           onOpenProfile: widget.onSwitchProfile,
           onProfilesChanged: widget.onProfilesChanged,
@@ -968,9 +1073,9 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
       await _refresh();
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(_conversationActionError(error, '星标'))));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_conversationActionError(error, '星标'))),
+      );
     }
   }
 
@@ -1030,9 +1135,9 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
       await _refresh();
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(_conversationActionError(error, '删除'))));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_conversationActionError(error, '删除'))),
+      );
     }
   }
 
@@ -1230,9 +1335,7 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
                     child: _archiveViewHeader(context, archived.length),
                   ),
                   if (archived.isEmpty)
-                    SliverToBoxAdapter(
-                      child: _mutedNote(context, '归档里还没有会话。'),
-                    )
+                    SliverToBoxAdapter(child: _mutedNote(context, '归档里还没有会话。'))
                   else
                     GroupedList(
                       itemCount: archived.length,
@@ -1433,4 +1536,41 @@ class _StickyTabHeaderDelegate extends SliverPersistentHeaderDelegate {
   @override
   bool shouldRebuild(covariant _StickyTabHeaderDelegate oldDelegate) =>
       oldDelegate.title != title || oldDelegate.action != action;
+}
+
+class _OnlineDuration extends StatefulWidget {
+  const _OnlineDuration(this.watch);
+  final Stopwatch watch;
+
+  @override
+  State<_OnlineDuration> createState() => _OnlineDurationState();
+}
+
+class _OnlineDurationState extends State<_OnlineDuration> {
+  late final Timer _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => setState(() {}),
+    );
+  }
+
+  @override
+  void dispose() {
+    _ticker.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final elapsed = widget.watch.elapsed;
+    String pad(int n) => n.toString().padLeft(2, '0');
+    return Text(
+      '已连接  ${pad(elapsed.inHours)}:${pad(elapsed.inMinutes % 60)}:${pad(elapsed.inSeconds % 60)}',
+      style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+    );
+  }
 }

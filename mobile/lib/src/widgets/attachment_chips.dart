@@ -135,7 +135,12 @@ class ComposerAttachmentList extends StatelessWidget {
 
 /// 历史消息上的附件：只展示文件名、类型与大小（可点开查看原图）。
 class HistoryAttachments extends StatelessWidget {
-  const HistoryAttachments({super.key, required this.items});
+  const HistoryAttachments({
+    super.key,
+    required this.items,
+    required this.onOpen,
+  });
+  final void Function(int index) onOpen;
   final List<RemoteAttachmentInfo> items;
 
   @override
@@ -148,38 +153,30 @@ class HistoryAttachments extends StatelessWidget {
         spacing: 6,
         runSpacing: 6,
         children: [
-          for (final item in items)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerHigh,
-                borderRadius: BorderRadius.circular(10),
+          for (final (index, item) in items.indexed)
+            FilledButton.tonalIcon(
+              onPressed: () => onOpen(index),
+              icon: Icon(
+                item.isImage
+                    ? Icons.image_outlined
+                    : Icons.insert_drive_file_outlined,
+                size: 18,
               ),
-              child: Row(
+              label: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(
-                    item.isImage
-                        ? Icons.image_outlined
-                        : Icons.insert_drive_file_outlined,
-                    size: 16,
-                  ),
-                  const SizedBox(width: 6),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 200),
-                    child: Text(
-                      item.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelMedium,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
                   Text(
-                    '${_typeLabel(item)} · ${formatBytes(item.size)}',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
+                    item.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelMedium,
+                  ),
+                  Text(
+                    '${item.mimeType.split('/').last.toUpperCase()} · ${formatBytes(item.size)}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall,
                   ),
                 ],
               ),
@@ -187,13 +184,5 @@ class HistoryAttachments extends StatelessWidget {
         ],
       ),
     );
-  }
-
-  String _typeLabel(RemoteAttachmentInfo item) {
-    final slash = item.mimeType.indexOf('/');
-    if (slash < 0 || slash == item.mimeType.length - 1) {
-      return item.isImage ? '图片' : '文件';
-    }
-    return item.mimeType.substring(slash + 1).toUpperCase();
   }
 }

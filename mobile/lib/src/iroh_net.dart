@@ -12,7 +12,8 @@ class IrohNet {
   static const MethodChannel _channel = MethodChannel('com.nioma.remote/iroh');
 
   static String? _publicKeyB64;
-  static final Map<String, Map<String, dynamic>> _paths = <String, Map<String, dynamic>>{};
+  static final Map<String, Map<String, dynamic>> _paths =
+      <String, Map<String, dynamic>>{};
 
   /// 本机设备公钥（base64 raw 32 字节），与 iroh EndpointId 一致。
   static Future<String> publicKey() async {
@@ -30,14 +31,16 @@ class IrohNet {
   }
 
   static Future<void> connect(String endpointId, String? ticket) async {
-    await _call('connect', {
-      'endpointId': endpointId,
-      'ticket': ticket,
-    });
+    await _call('connect', {'endpointId': endpointId, 'ticket': ticket});
     try {
       final path = await _call('path', {'endpointId': endpointId});
-      if (path is Map) _paths[endpointId] = Map<String, dynamic>.from(path);
+      if (path is Map) {
+        _paths[endpointId] = Map<String, dynamic>.from(path);
+      } else {
+        _paths.remove(endpointId);
+      }
     } catch (_) {
+      _paths.remove(endpointId);
       // 线路信息只用于展示，失败不影响连接。
     }
   }
@@ -86,16 +89,27 @@ class IrohNet {
     return raw
         .whereType<Map>()
         .map(
-          (item) => (
-            url: '${item['url']}',
-            connected: item['connected'] == true,
-          ),
+          (item) =>
+              (url: '${item['url']}', connected: item['connected'] == true),
         )
         .toList(growable: false);
   }
 
   /// 桌面线路标签：直连或中继。
-  static String pathLabel(String endpointId) => describePath(_paths[endpointId]);
+  static Map<String, dynamic>? currentPath(String id) => _paths[id];
+
+  static String compactPath(Map<String, dynamic>? path) {
+    final mode = switch (path?['mode']) {
+      'direct' => '直连',
+      'relay' => '中继',
+      _ => '已连接',
+    };
+    final ms = path?['rttMs'];
+    return ms is int && ms > 0 ? '$mode · ${ms}ms' : mode;
+  }
+
+  static String pathLabel(String endpointId) =>
+      describePath(_paths[endpointId]);
 
   static String describePath(Map<String, dynamic>? path) {
     if (path == null) return '尚未建立连接';
@@ -104,15 +118,22 @@ class IrohNet {
     final rtt = path['rttMs'];
     final suffix = rtt is int && rtt > 0 ? ' · ${rtt}ms' : '';
     if (mode == 'direct') {
-      return addr is String && addr.isNotEmpty ? '直连 $addr$suffix' : '直连$suffix';
+      return addr is String && addr.isNotEmpty
+          ? '直连 $addr$suffix'
+          : '直连$suffix';
     }
     if (mode == 'relay') {
-      return addr is String && addr.isNotEmpty ? '中继 $addr$suffix' : '中继$suffix';
+      return addr is String && addr.isNotEmpty
+          ? '中继 $addr$suffix'
+          : '中继$suffix';
     }
     return '线路未知';
   }
 
-  static Future<Object?> _call(String method, [Map<String, Object?>? args]) async {
+  static Future<Object?> _call(
+    String method, [
+    Map<String, Object?>? args,
+  ]) async {
     try {
       return await _channel.invokeMethod<Object?>(method, args);
     } on MissingPluginException {

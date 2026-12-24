@@ -197,7 +197,7 @@ class IrohBridge(private val context: Context) {
 
     private fun path(desktopId: String): Map<String, Any?>? {
         val conn = connections[desktopId] ?: return null
-        val selected = conn.paths().firstOrNull { it.isSelected } ?: conn.paths().firstOrNull() ?: return null
+        val selected = conn.paths().firstOrNull { it.isSelected } ?: return null
         return mapOf(
             "mode" to if (selected.isRelay) "relay" else if (selected.isIp) "direct" else "unknown",
             "addr" to selected.remoteAddr,
