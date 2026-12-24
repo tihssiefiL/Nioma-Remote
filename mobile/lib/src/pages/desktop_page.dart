@@ -1,4 +1,6 @@
 import '../conversation_cache.dart';
+import '../drafts.dart';
+import '../unread.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -7,6 +9,7 @@ import '../api_client.dart';
 import '../conversation.dart';
 import '../desktop_session.dart';
 import '../error_hint.dart';
+import '../format.dart';
 import '../iroh_net.dart';
 import '../models.dart';
 import '../notifications.dart';
@@ -85,6 +88,27 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
   String? _error;
 
   String? _projectFilter;
+  /// 当前范围：`project`（Agent，绑项目）或 `general`（Chat，通用会话）。
+  String _scope = 'project';
+  /// 用户是否手动选过范围（没选过时按是否有项目给默认）。
+  bool _scopeChosen = false;
+
+  /// 未读游标：按设备持久化，进入详情并展示最新终态轮次后标已读。
+  late UnreadTracker _unread;
+
+  /// 会话搜索：电脑搜索（支持时）或本机缓存搜索（离线 / 旧电脑）。
+  bool _searchOpen = false;
+  final TextEditingController _searchController = TextEditingController();
+  List<RemoteSearchHit> _searchItems = const <RemoteSearchHit>[];
+  bool _searching = false;
+  bool _searchLoadingMore = false;
+  String? _searchNote;
+  String _searchQuery = '';
+  int _searchGeneration = 0;
+
+  /// 归档过滤（默认只看未归档，与列表同一套判定）与分页游标。
+  String _searchArchived = 'active';
+  String? _searchNextCursor;
   Future<void>? _inflight;
   Timer? _timer;
   final _link = ValueNotifier<(String, Map<String, dynamic>?)>(('连接中', null));
@@ -93,6 +117,68 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
   bool _sheetOpen = false;
   bool _reconnecting = false;
   String get _endpoint => _profile.selectedEndpoint?.endpointId ?? '';
+
+  bool get _supportsGeneral => _session.supportsGeneralSessions;
+
+  String _prefScopeKey(String deviceId) => 'ui_${deviceId}_scope';
+  String _prefProjectKey(String deviceId) => 'ui_${deviceId}_project';
+
+  /// 读回本机按已配对电脑分别记住的标签与项目选择。
+  Future<void> _loadPrefs() async {
+    final store = widget.repository.store;
+    final deviceId = _profile.id;
+    try {
+      final savedScope = await store.read(_prefScopeKey(deviceId));
+      final savedProject = await store.read(_prefProjectKey(deviceId));
+      if (!mounted) return;
+      final hasScope = savedScope == 'general' || savedScope == 'project';
+      final projects = _profile.projects;
+      setState(() {
+        _scopeChosen = hasScope;
+        _scope = hasScope ? savedScope! : (projects.isEmpty ? 'general' : 'project');
+        if (savedProject != null &&
+            savedProject.isNotEmpty &&
+            projects.any((project) => project.id == savedProject)) {
+          _projectFilter = savedProject;
+        }
+      });
+    } catch (_) {
+      // 读偏好失败时用默认标签，不影响连接。
+    }
+  }
+
+  Future<void> _setScope(String scope) async {
+    if (scope == _scope) return;
+    setState(() {
+      _scope = scope;
+      _scopeChosen = true;
+      _archiveView = false;
+      // 切换 Agent / Chat：清理旧搜索结果，并让进行中的搜索请求失效。
+      _resetSearch();
+    });
+    try {
+      await widget.repository.store.write(_prefScopeKey(_profile.id), scope);
+    } catch (_) {
+      // 偏好写入失败不阻断切换。
+    }
+  }
+
+  Future<void> _setProjectFilter(String? projectId) async {
+    setState(() {
+      _projectFilter = projectId;
+      _archiveView = false;
+      // 换项目筛选：旧搜索结果不再属于当前范围，清理并让旧请求失效。
+      _resetSearch();
+    });
+    try {
+      await widget.repository.store.write(
+        _prefProjectKey(_profile.id),
+        projectId ?? '',
+      );
+    } catch (_) {
+      // 偏好写入失败不阻断筛选。
+    }
+  }
 
   Future<void> _reconnect() async {
     if (_reconnecting || !mounted) return;
@@ -135,7 +221,10 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     _profile = widget.profile;
     _session = widget.session ?? DesktopSession(_profile);
     _cache = ConversationCache(widget.repository.store, _profile);
+    _unread = UnreadTracker(widget.repository.store, _profile.id);
+    _unread.addListener(_onUnreadChanged);
     unawaited(_restore());
+    unawaited(_loadPrefs());
     WidgetsBinding.instance.addObserver(this);
     tappedNotification.addListener(_onTap);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -153,12 +242,33 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
   @override
   void didUpdateWidget(DesktopPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.profile.id != oldWidget.profile.id) _online = null;
-    if (widget.profile.id != oldWidget.profile.id ||
+    final deviceChanged = widget.profile.id != oldWidget.profile.id;
+    if (deviceChanged) _online = null;
+    if (deviceChanged ||
         widget.profile.label != oldWidget.profile.label ||
         widget.profile.deviceName != oldWidget.profile.deviceName) {
       _profile = widget.profile;
     }
+    if (deviceChanged) {
+      // 换电脑：先按新设备重新确认标签、项目与最近会话归属，不沿用上一台的选择。
+      _projectFilter = null;
+      _scopeChosen = false;
+      _lastSignature = null;
+      // 未读与搜索都按电脑隔离：换机时取消旧请求并换代价本。
+      _unread.removeListener(_onUnreadChanged);
+      _unread = UnreadTracker(widget.repository.store, widget.profile.id);
+      _unread.addListener(_onUnreadChanged);
+      _searchGeneration++;
+      _searchItems = const <RemoteSearchHit>[];
+      _searchQuery = '';
+      _searchNextCursor = null;
+      _searchController.clear();
+      unawaited(_loadPrefs());
+    }
+  }
+
+  void _onUnreadChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onTap() {
@@ -232,6 +342,8 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     _workbenchScroll.dispose();
     _sessionsScroll.dispose();
     tappedNotification.removeListener(_onTap);
+    _unread.removeListener(_onUnreadChanged);
+    _searchController.dispose();
     _link.dispose();
     _session.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -316,6 +428,14 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
           !projects.any((project) => project.id == _projectFilter)) {
         _projectFilter = null;
       }
+      // 无项目的新版电脑首次连接默认进入 Chat；旧电脑不支持通用会话时始终留在 Agent。
+      final nextScope = !_supportsGeneral
+          ? 'project'
+          : (!_scopeChosen
+              ? (projects.isEmpty ? 'general' : 'project')
+              : _scope);
+      // 未读基线：首次同步把当前已有终态记为已读，不点亮历史。
+      if (!_unread.loaded) unawaited(_unread.load(chats));
       // 轮询结果与上次一致时不重建列表：长列表每 3 秒全量 setState 会导致滚动掉帧。
       final signature = _viewSignature(nextProfile, chats, tasks, interactions);
       final changed = _loading || _error != null || signature != _lastSignature;
@@ -326,6 +446,7 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
         _chats = chats;
         _tasks = tasks;
         _interactions = interactions;
+        _scope = nextScope;
         _loading = false;
         _error = null;
       });
@@ -388,6 +509,14 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
         ..write(c.lastRunStatus)
         ..write(':')
         ..write(c.starred)
+        ..write(':')
+        ..write(c.scope)
+        ..write(':')
+        ..write(c.tools)
+        ..write(':')
+        ..write(c.toolsLocked)
+        ..write(':')
+        ..write(c.activeRunId)
         ..write(':')
         ..write(c.archived);
     }
@@ -452,6 +581,36 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     }
   }
 
+  /// 停止当前轮次（工作台里「请在电脑端确认」事项提供停止操作）。
+  Future<void> _stopEntry(RemoteInteractionEntry entry) async {
+    try {
+      await _session.stopConversation(entry.sessionId, entry.runId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('已请求停止当前回复')));
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(_stopError(e))),
+        );
+      }
+    } finally {
+      await _refresh();
+    }
+  }
+
+  String _stopError(Object error) {
+    if (error is RemoteApiException) {
+      return switch (error.code) {
+        'REMOTE_RUN_STALE' => '该轮次已结束，未影响新的回复',
+        'REMOTE_METHOD_UNKNOWN' => '电脑端版本不支持停止，请更新电脑端',
+        _ => '停止失败：${error.message}',
+      };
+    }
+    return '停止失败：$error';
+  }
+
   /// 会话改名：从列表长按（或对话页的铅笔）进入；只改显示名，不动对话内容。
   Future<void> _renameConversation(Conversation conversation) async {
     final next = await showRenameDialog(
@@ -510,8 +669,11 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _openConversation(String id) async {
+  Future<void> _openConversation(String id, {String? turnId}) async {
     _opened = id;
+    // 会话归属以当前列表为准：Chat 与项目会话按同一个 id 打开，入口只隐藏项目专属操作。
+    final general =
+        _chats.items.where((c) => c.id == id).firstOrNull?.isGeneral ?? false;
     await Navigator.push(
       context,
       MaterialPageRoute(
@@ -520,9 +682,14 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
           id: id,
           cache: _cache,
           offline: _error != null,
+          general: general,
+          initialTurnId: turnId,
         ),
       ),
     );
+    // 进入详情并展示最新终态轮次后标已读（旧请求 / 旧轮次不会覆盖）。
+    final seen = _chats.items.where((c) => c.id == id).firstOrNull;
+    if (seen != null) unawaited(_unread.markRead(seen));
     _opened = null;
     if (mounted) await _refresh();
   }
@@ -544,16 +711,18 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     if (mounted) await _refresh();
   }
 
-  Future<void> _openNewConversation() async {
+  Future<void> _openNewConversation({String? scope}) async {
+    final target = scope ?? (_supportsGeneral && _scope == 'general' ? 'general' : 'project');
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (routeContext) => Scaffold(
-          appBar: AppBar(title: const Text('新对话')),
+          appBar: AppBar(title: Text(target == 'general' ? '新对话 · Chat' : '新对话')),
           body: SafeArea(
             child: NewConversationPage(
               session: _session,
               profile: _profile,
               loading: _loading || _error != null,
+              scope: target,
               onCreated: (id) async {
                 Navigator.of(routeContext).pop();
                 if (mounted) await _openConversation(id);
@@ -942,6 +1111,54 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     return '';
   }
 
+  /// 失败分区：普通会话最近失败轮次（来源、时间与简短说明）。
+  Widget _failedConversationTile(BuildContext context, Conversation chat) {
+    final theme = Theme.of(context);
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+      leading: Icon(Icons.error_outline, color: theme.colorScheme.error, size: 20),
+      title: Text(chat.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(
+        [
+          chat.isGeneral ? 'Chat' : _profile.projectName(chat.projectId),
+          '回复失败',
+          if (chat.updatedAt > 0) formatMessageTime(chat.updatedAt),
+        ].join(' · '),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      onTap: () => _openConversation(chat.id),
+    );
+  }
+
+  /// 失败分区：可见的失败 Worker 任务（状态未知不推断为失败）。
+  Widget _failedTaskTile(BuildContext context, WorkerTask task) {
+    final theme = Theme.of(context);
+    final reason = (task.error ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+    final at = task.finishedAt ?? task.startedAt ?? task.createdAt;
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+      leading: Icon(Icons.error_outline, color: theme.colorScheme.error, size: 20),
+      title: Text(
+        task.input.title.isEmpty ? '外部任务' : task.input.title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      subtitle: Text(
+        [
+          'Worker 任务',
+          _profile.projectName(task.projectId),
+          if (reason.isNotEmpty)
+            reason.length > 60 ? '${reason.substring(0, 60)}…' : reason,
+          if (at > 0) formatMessageTime(at),
+        ].join(' · '),
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+      ),
+      onTap: () => _openTask(task.id),
+    );
+  }
+
   Widget _conversationTile(
     BuildContext context,
     Conversation conversation, {
@@ -959,6 +1176,10 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
       minVerticalPadding: 10,
       title: Row(
         children: [
+          if (_unread.isUnread(conversation)) ...[
+            Icon(Icons.circle, size: 8, color: theme.colorScheme.primary),
+            const SizedBox(width: 5),
+          ],
           if (conversation.starred) ...[
             Icon(
               Icons.star_rounded,
@@ -992,7 +1213,9 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
           Expanded(
             child: Text(
               [
-                _profile.projectName(conversation.projectId),
+                conversation.isGeneral
+                    ? 'Chat'
+                    : _profile.projectName(conversation.projectId),
                 if (status.isNotEmpty) status,
               ].join(' · '),
               maxLines: 1,
@@ -1128,6 +1351,10 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     if (confirmed != true || !mounted) return;
     try {
       await _session.removeConversation(conversation.id);
+      // 删除会话：清掉对应草稿记录。
+      DraftStore.instance.clearConversation(_profile.id, conversation.id);
+      unawaited(DraftStore.instance.flush());
+      unawaited(_unread.clearSession(conversation.scope, conversation.id));
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
@@ -1199,6 +1426,12 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     final chats = _chats.items.where((c) => c.workerTaskId == null).toList();
     final now = DateTime.now().millisecondsSinceEpoch;
     final running = chats.where((c) => c.running).toList();
+    // 失败聚合：最近失败轮次的会话 + 可见的失败 Worker 任务；停止 / 取消 / 断线不计失败。
+    // Worker 任务自己的会话带 workerTaskId，已在上面排除，同一任务不会重复。
+    final failedChats = chats
+        .where((c) => !c.running && c.lastRunStatus == 'failed')
+        .toList();
+    final failedTasks = _tasks.where((t) => t.status == 'failed').toList();
     final recent = chats
         .where((c) => !c.running && !isConversationArchived(c, now: now))
         .toList();
@@ -1245,6 +1478,9 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
                       return InteractionCard(
                         key: ValueKey(entry.id),
                         entry: entry,
+                        onStop: entry.isHostConfirm
+                            ? () => _stopEntry(entry)
+                            : null,
                         onRespond: (decision, {answers, feedback}) => _respond(
                           entry,
                           decision: decision.isEmpty ? null : decision,
@@ -1263,6 +1499,25 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
                     itemCount: running.length,
                     itemBuilder: (context, index) =>
                         _conversationTile(context, running[index]),
+                  ),
+                ],
+                if (failedChats.isNotEmpty || failedTasks.isNotEmpty) ...[
+                  SliverToBoxAdapter(
+                    child: _sectionTitle(
+                      context,
+                      '失败 · ${failedChats.length + failedTasks.length}',
+                      hint: '查看详情，不会自动重试',
+                    ),
+                  ),
+                  GroupedList(
+                    itemCount: failedChats.length + failedTasks.length,
+                    itemBuilder: (context, index) =>
+                        index < failedChats.length
+                        ? _failedConversationTile(context, failedChats[index])
+                        : _failedTaskTile(
+                            context,
+                            failedTasks[index - failedChats.length],
+                          ),
                   ),
                 ],
                 SliverToBoxAdapter(child: _sectionTitle(context, '最近会话')),
@@ -1288,11 +1543,17 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
       return const Center(child: CircularProgressIndicator());
     }
     final now = DateTime.now().millisecondsSinceEpoch;
+    final general = _supportsGeneral && _scope == 'general';
+    // Chat 只列这台电脑的通用会话（含旧纯对话）；Agent 只列项目会话并按项目筛选。
     final chats = _chats.items
         .where(
           (c) =>
               c.workerTaskId == null &&
-              (_projectFilter == null || c.projectId == _projectFilter),
+              (general
+                  ? c.isGeneral
+                  : !c.isGeneral &&
+                        (_projectFilter == null ||
+                            c.projectId == _projectFilter)),
         )
         .toList();
     // 与电脑端侧栏同一套分组：归档的会话收进下方「归档」入口，最近列表只留未归档的。
@@ -1313,14 +1574,24 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
             pinned: true,
             delegate: _StickyTabHeaderDelegate(
               title: '会话',
-              action: FilledButton.tonalIcon(
-                onPressed: _openNewConversation,
-                icon: const Icon(Icons.add, size: 18),
-                label: const Text('新对话'),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(0, 38),
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                ),
+              action: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: _searchOpen ? '关闭搜索' : '搜索会话',
+                    onPressed: _toggleSearch,
+                    icon: Icon(_searchOpen ? Icons.close : Icons.search),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: _openNewConversation,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: Text(general ? '新 Chat' : '新对话'),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(0, 38),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -1328,9 +1599,15 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
             padding: const EdgeInsets.fromLTRB(16, 6, 16, 32),
             sliver: SliverMainAxisGroup(
               slivers: [
-                if (_profile.projects.isNotEmpty)
+                if (_searchOpen) SliverToBoxAdapter(child: _searchRow(context)),
+                if (_supportsGeneral)
+                  SliverToBoxAdapter(child: _scopeSwitch(context)),
+                if (!general && _profile.projects.isNotEmpty)
                   SliverToBoxAdapter(child: _projectFilterRow(context)),
-                if (_archiveView) ...[
+                if (_searchQuery.isNotEmpty) ..._searchResultSlivers(
+                  context,
+                  general,
+                ) else if (_archiveView) ...[
                   SliverToBoxAdapter(
                     child: _archiveViewHeader(context, archived.length),
                   ),
@@ -1353,7 +1630,9 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
                         child: Center(
                           child: Text(
                             archived.isEmpty
-                                ? '该项目下还没有会话'
+                                ? (general
+                                      ? 'Chat 里还没有会话，点右上角开始新的对话。'
+                                      : '该项目下还没有会话')
                                 : '最近列表是空的，旧对话收在下方「归档」里。',
                             style: theme.textTheme.bodyMedium?.copyWith(
                               color: theme.colorScheme.onSurfaceVariant,
@@ -1433,6 +1712,362 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     );
   }
 
+  /// 清空搜索结果并让进行中的搜索请求失效（切换标签/项目、换电脑、关闭搜索）。
+  void _resetSearch() {
+    _searchGeneration++;
+    _searchController.clear();
+    _searchQuery = '';
+    _searchItems = const <RemoteSearchHit>[];
+    _searchNextCursor = null;
+    _searchNote = null;
+    _searching = false;
+    _searchLoadingMore = false;
+  }
+
+  void _toggleSearch() {
+    setState(() {
+      _searchOpen = !_searchOpen;
+      if (!_searchOpen) _resetSearch();
+    });
+  }
+
+  void _setSearchArchived(String value) {
+    if (_searchArchived == value) return;
+    setState(() => _searchArchived = value);
+    // 切换归档范围后按当前关键词重新搜索，并让旧请求失效。
+    if (_searchQuery.isNotEmpty) unawaited(_runSearch(_searchQuery));
+  }
+
+  Widget _searchRow(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _searchController,
+                  textInputAction: TextInputAction.search,
+                  onSubmitted: _runSearch,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    hintText: '搜索标题与已落盘正文',
+                    prefixIcon: const Icon(Icons.search, size: 18),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              FilledButton.tonal(
+                onPressed: () => _runSearch(_searchController.text),
+                child: const Text('搜索'),
+              ),
+              if (_searching || _searchQuery.isNotEmpty)
+                IconButton(
+                  tooltip: '清除搜索',
+                  onPressed: () {
+                    setState(() {
+                      _searchGeneration++;
+                      _searchController.clear();
+                      _searchQuery = '';
+                      _searchItems = const <RemoteSearchHit>[];
+                      _searchNextCursor = null;
+                      _searchNote = null;
+                      _searching = false;
+                      _searchLoadingMore = false;
+                    });
+                  },
+                  icon: const Icon(Icons.clear, size: 18),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            children: [
+              ChoiceChip(
+                label: const Text('未归档'),
+                selected: _searchArchived == 'active',
+                onSelected: (_) => _setSearchArchived('active'),
+              ),
+              ChoiceChip(
+                label: const Text('归档'),
+                selected: _searchArchived == 'archived',
+                onSelected: (_) => _setSearchArchived('archived'),
+              ),
+              ChoiceChip(
+                label: const Text('全部'),
+                selected: _searchArchived == 'all',
+                onSelected: (_) => _setSearchArchived('all'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 运行会话搜索：电脑支持时走宿主（标题 + 已落盘正文，带当前项目与归档过滤），
+  /// 离线或旧电脑只搜本机缓存并标明范围。切换标签/项目/电脑后旧结果会被清理。
+  Future<void> _runSearch(String raw) async {
+    final query = raw.trim();
+    if (query.isEmpty) {
+      setState(() {
+        _searchQuery = '';
+        _searchItems = const <RemoteSearchHit>[];
+        _searchNextCursor = null;
+        _searchNote = null;
+      });
+      return;
+    }
+    final generation = ++_searchGeneration;
+    final deviceId = _profile.id;
+    final general = _supportsGeneral && _scope == 'general';
+    final projectId = general ? null : _projectFilter;
+    final archived = _searchArchived;
+    setState(() {
+      _searching = true;
+      _searchQuery = query;
+      _searchItems = const <RemoteSearchHit>[];
+      _searchNextCursor = null;
+      _searchNote = null;
+    });
+    var localOnly = false;
+    try {
+      if (_error == null && _session.supportsSearch) {
+        final result = await _session.searchConversations(
+          query: query,
+          scope: general ? 'general' : 'project',
+          projectId: projectId,
+          archived: archived,
+          limit: 20,
+        );
+        // 切换电脑 / 切换标签 / 新请求后丢弃旧结果。
+        if (!mounted || generation != _searchGeneration || deviceId != _profile.id) {
+          return;
+        }
+        setState(() {
+          _searchItems = result.items;
+          _searchNextCursor = result.nextCursor;
+          _searching = false;
+        });
+      } else {
+        localOnly = true;
+      }
+    } catch (e) {
+      if (!mounted || generation != _searchGeneration || deviceId != _profile.id) {
+        return;
+      }
+      setState(() {
+        _searching = false;
+        _searchNote = '搜索失败：$e';
+      });
+      return;
+    }
+    if (!localOnly) return;
+    // 离线或旧电脑：只搜本机缓存里的会话（会话名与已缓存对话文本），并标明范围。
+    final local = await _localSearch(query, general, projectId);
+    if (!mounted || generation != _searchGeneration || deviceId != _profile.id) {
+      return;
+    }
+    setState(() {
+      _searching = false;
+      _searchItems = local;
+      _searchNextCursor = null;
+      _searchNote = '仅搜索本机缓存（离线或电脑端版本不支持）：${local.length} 条命中';
+    });
+  }
+
+  /// 加载下一页（按上一页返回的游标）；切换标签/项目或发起新搜索后旧请求失效。
+  Future<void> _loadMoreSearch() async {
+    final cursor = _searchNextCursor;
+    if (cursor == null || _searching || _searchLoadingMore || _searchQuery.isEmpty) {
+      return;
+    }
+    final generation = _searchGeneration;
+    final deviceId = _profile.id;
+    final general = _supportsGeneral && _scope == 'general';
+    setState(() => _searchLoadingMore = true);
+    try {
+      final result = await _session.searchConversations(
+        query: _searchQuery,
+        scope: general ? 'general' : 'project',
+        projectId: general ? null : _projectFilter,
+        archived: _searchArchived,
+        cursor: cursor,
+        limit: 20,
+      );
+      if (!mounted || generation != _searchGeneration || deviceId != _profile.id) {
+        return;
+      }
+      setState(() {
+        _searchItems = [..._searchItems, ...result.items];
+        _searchNextCursor = result.nextCursor;
+      });
+    } catch (e) {
+      if (mounted && generation == _searchGeneration) {
+        setState(() => _searchNote = '加载更多失败：$e');
+      }
+    } finally {
+      if (mounted && generation == _searchGeneration) {
+        setState(() => _searchLoadingMore = false);
+      }
+    }
+  }
+
+  /// 本机缓存搜索：只读已缓存会话标题与最近轮次文本，不访问网络；
+  /// 同样遵守当前项目、归档范围与标签。
+  Future<List<RemoteSearchHit>> _localSearch(
+    String query,
+    bool general,
+    String? projectId,
+  ) async {
+    final needle = query.toLowerCase();
+    final hits = <RemoteSearchHit>[];
+    try {
+      final cached = await _cache.recent();
+      for (final chat in cached.items) {
+        if (chat.isGeneral != general) continue;
+        if (!general && projectId != null && chat.projectId != projectId) {
+          continue;
+        }
+        final archived = isConversationArchived(chat);
+        if (_searchArchived == 'active' && archived) continue;
+        if (_searchArchived == 'archived' && !archived) continue;
+        final detail = await _cache.read(chat.id);
+        var snippet = '';
+        String? turnId;
+        if (chat.title.toLowerCase().contains(needle)) snippet = chat.title;
+        for (final turn in detail?.turns ?? const <ConversationTurn>[]) {
+          if (turn.text.toLowerCase().contains(needle) ||
+              turn.input.toLowerCase().contains(needle)) {
+            final source = turn.text.isNotEmpty ? turn.text : turn.input;
+            final index = source.toLowerCase().indexOf(needle);
+            final start = index < 0 ? 0 : (index - 24).clamp(0, source.length);
+            snippet = source
+                .substring(start, (start + 120).clamp(0, source.length))
+                .replaceAll(RegExp(r'\s+'), ' ');
+            turnId = turn.id;
+            break;
+          }
+        }
+        if (snippet.isEmpty) continue;
+        hits.add(
+          RemoteSearchHit(
+            sessionId: chat.id,
+            title: chat.title,
+            scope: chat.scope,
+            projectId: chat.projectId,
+            turnId: turnId,
+            snippet: snippet,
+            updatedAt: chat.updatedAt,
+          ),
+        );
+      }
+    } catch (_) {
+      // 缓存不可读时返回空结果，不阻断界面。
+    }
+    return hits;
+  }
+
+  List<Widget> _searchResultSlivers(BuildContext context, bool general) {
+    final theme = Theme.of(context);
+    return [
+      if (_searching)
+        const SliverToBoxAdapter(
+          child: Padding(
+            padding: EdgeInsets.all(16),
+            child: Center(child: CircularProgressIndicator()),
+          ),
+        )
+      else ...[
+        if (_searchNote != null)
+          SliverToBoxAdapter(child: _mutedNote(context, _searchNote!)),
+        if (_searchItems.isEmpty && _searchNote == null)
+          SliverToBoxAdapter(
+            child: _mutedNote(
+              context,
+              _searching ? '正在搜索…' : '没有命中「$_searchQuery」的会话',
+            ),
+          )
+        else
+          GroupedList(
+            itemCount: _searchItems.length,
+            itemBuilder: (context, index) {
+              final hit = _searchItems[index];
+              return ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                title: Text(
+                  hit.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  [
+                    hit.isGeneral ? 'Chat' : _profile.projectName(hit.projectId),
+                    hit.snippet,
+                  ].where((part) => part.isNotEmpty).join(' · '),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall,
+                ),
+                trailing: hit.turnId == null
+                    ? null
+                    : const Icon(Icons.subdirectory_arrow_right, size: 16),
+                // 命中带轮次时打开会话并定位该轮。
+                onTap: () => _openConversation(
+                  hit.sessionId,
+                  turnId: hit.turnId,
+                ),
+              );
+            },
+          ),
+        if (_searchNextCursor != null)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Center(
+                child: TextButton(
+                  onPressed: _searchLoadingMore ? null : _loadMoreSearch,
+                  child: Text(_searchLoadingMore ? '正在加载…' : '加载更多'),
+                ),
+              ),
+            ),
+          ),
+      ],
+    ];
+  }
+
+  /// Agent / Chat 标签：连接支持通用会话能力的电脑后才显示。
+  Widget _scopeSwitch(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'project', label: Text('Agent')),
+                ButtonSegment(value: 'general', label: Text('Chat')),
+              ],
+              selected: {_scope},
+              showSelectedIcon: false,
+              style: SegmentedButton.styleFrom(
+                minimumSize: const Size(0, 36),
+                visualDensity: VisualDensity.compact,
+              ),
+              onSelectionChanged: (selection) {
+                if (selection.isEmpty) return;
+                unawaited(_setScope(selection.first));
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _projectFilterRow(BuildContext context) {
     final selected = _projectFilter == null
         ? null
@@ -1453,11 +2088,7 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
                     child: ChoiceChip(
                       label: const Text('全部项目'),
                       selected: _projectFilter == null,
-                      onSelected: (_) => setState(() {
-                        _projectFilter = null;
-                        // 换项目就退回最近列表：归档视图的对象已经变了。
-                        _archiveView = false;
-                      }),
+                      onSelected: (_) => _setProjectFilter(null),
                     ),
                   ),
                   for (final project in _profile.projects)
@@ -1466,10 +2097,7 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
                       child: ChoiceChip(
                         label: Text(project.name),
                         selected: _projectFilter == project.id,
-                        onSelected: (_) => setState(() {
-                          _projectFilter = project.id;
-                          _archiveView = false;
-                        }),
+                        onSelected: (_) => _setProjectFilter(project.id),
                       ),
                     ),
                 ],

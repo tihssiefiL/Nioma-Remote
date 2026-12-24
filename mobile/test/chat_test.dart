@@ -43,16 +43,25 @@ class FakeSession extends DesktopSession {
 
   @override
   Future<String> sendConversation(
-    String projectId,
+    String? projectId,
     String content, {
     String? sessionId,
+    String? scope,
+    String? tools,
+    String? channelId,
+    String? modelId,
     List<String> attachmentIds = const <String>[],
     String? draftId,
     String? requestId,
   }) async {
     submitted = '$projectId/$sessionId/$content';
+    lastScope = scope;
+    lastTools = tools;
     return sessionId ?? 'new';
   }
+
+  String? lastScope;
+  String? lastTools;
 
   String? submitted;
   final task = WorkerTask.fromJson({

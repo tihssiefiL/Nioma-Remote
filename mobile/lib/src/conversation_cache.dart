@@ -72,6 +72,9 @@ class ConversationCache {
       'id': c.id,
       'title': c.title,
       'projectId': c.projectId,
+      // 范围与工具开关随缓存保存：避免旧电脑连接时把 Chat 缓存误当项目会话清理。
+      'scope': c.scope,
+      if (c.tools != null) 'tools': c.tools,
       'lastRunId': c.lastRunId,
       'lastRunStatus': c.lastRunStatus,
       'partial': c.running,
@@ -141,10 +144,13 @@ class ConversationCache {
     _syncing = true;
     try {
       final visible = {for (final c in list.items) c.id: c};
+      final generalSupported = session.supportsGeneralSessions;
       for (final row in await _index()) {
         final id = row['id'] as String;
         final chat = visible[id];
         if (chat == null) {
+          // 旧版电脑不返回通用会话：不把本机缓存的 Chat 会话当成被删除。
+          if (row['scope'] == 'general' && !generalSupported) continue;
           await remove(id);
           continue;
         }
@@ -153,7 +159,8 @@ class ConversationCache {
             (row['partial'] != true &&
                 chat.lastRunId == row['lastRunId'] &&
                 chat.lastRunStatus == row['lastRunStatus'] &&
-                chat.title == row['title'])) {
+                chat.title == row['title'] &&
+                chat.scope == (row['scope'] ?? 'project'))) {
           continue;
         }
         try {

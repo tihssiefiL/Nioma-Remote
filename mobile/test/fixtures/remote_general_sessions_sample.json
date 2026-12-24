@@ -1,0 +1,88 @@
+{
+  "_note": "28-A 脱敏样例：桌面与手机两端共用同一份，只用于 DTO 与 RPC 参数解析测试，不含任何真实设备、项目或会话数据。",
+  "helloResult": {
+    "protocolVersion": 1,
+    "methods": [
+      "hello",
+      "projects/list",
+      "sessions/list",
+      "sessions/get",
+      "sessions/send",
+      "sessions/setTools",
+      "sessions/stop",
+      "sessions/rename",
+      "interactions/list",
+      "interactions/respond"
+    ],
+    "limits": { "listLimitMax": 100, "submitMaxTtlMs": 300000 },
+    "capabilities": ["run-status", "general-sessions"]
+  },
+  "sessionsListResult": {
+    "items": [
+      {
+        "id": "s-project-1",
+        "projectId": "p-demo",
+        "scope": "project",
+        "title": "修复登录页",
+        "updatedAt": 1766200000000,
+        "running": false,
+        "starred": true,
+        "lastRunId": "r-1",
+        "lastRunStatus": "done"
+      },
+      {
+        "id": "s-general-1",
+        "projectId": "",
+        "scope": "general",
+        "tools": "auto",
+        "toolsLocked": false,
+        "activeRunId": "r-2",
+        "title": "查看电脑上的 Node 版本",
+        "updatedAt": 1766200005000,
+        "running": true
+      },
+      {
+        "id": "s-chat-old",
+        "projectId": "",
+        "scope": "general",
+        "tools": "off",
+        "toolsLocked": false,
+        "title": "旧纯对话",
+        "updatedAt": 1766100000000,
+        "running": false
+      }
+    ]
+  },
+  "sendGeneralCreate": {
+    "scope": "general",
+    "tools": "auto",
+    "content": "查看电脑上的 Node 版本"
+  },
+  "sendGeneralContinue": {
+    "scope": "general",
+    "sessionId": "s-general-1",
+    "content": "还有其他版本吗？"
+  },
+  "setToolsParams": { "sessionId": "s-general-1", "tools": "off", "expectedTools": "auto" },
+  "setToolsResult": {
+    "id": "s-general-1",
+    "projectId": "",
+    "scope": "general",
+    "tools": "off",
+    "toolsLocked": false,
+    "title": "查看电脑上的 Node 版本",
+    "updatedAt": 1766200006000,
+    "running": false
+  },
+  "stopParams": { "sessionId": "s-general-1", "runId": "r-2" },
+  "stopResult": { "sessionId": "s-general-1", "runId": "r-2", "stopped": true },
+  "hostConfirmEntry": {
+    "id": "dg-demo-1",
+    "kind": "host_confirm",
+    "sessionId": "s-general-1",
+    "runId": "r-2",
+    "projectId": "",
+    "expiresAt": 1766200090000,
+    "title": "请求访问本机目录"
+  }
+}

@@ -3,13 +3,16 @@ import 'dart:async';
 import 'src/notifications.dart';
 import 'package:flutter/material.dart';
 
+import 'src/drafts.dart';
 import 'src/pages/home_page.dart';
 import 'src/store.dart';
 import 'src/theme.dart';
 import 'src/widgets/launch_splash.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 草稿在手机本地持久化：启动时读回再进入界面，避免恢复时覆盖用户已输入的文字。
+  await DraftStore.instance.attach(const SecureKeyValueStore());
   runApp(const NiomaRemoteApp());
   listenForNotifications();
   // 用户之前开启了及时提醒且通知仍启用：冷启动时恢复前台服务与轮询。

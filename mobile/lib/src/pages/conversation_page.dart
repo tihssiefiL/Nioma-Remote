@@ -15,6 +15,8 @@ import '../conversation.dart';
 import '../desktop_session.dart';
 import '../widgets/error_banner.dart';
 import '../widgets/chat_composer.dart';
+import '../widgets/model_picker.dart';
+import '../widgets/tools_switch.dart';
 import 'turn_changes_page.dart';
 import 'attachment_page.dart';
 
@@ -25,11 +27,20 @@ class ConversationPage extends StatefulWidget {
     required this.id,
     this.cache,
     this.offline = false,
+    this.general = false,
+    this.initialTurnId,
   });
   final bool offline;
   final ConversationCache? cache;
   final DesktopSession session;
   final String id;
+
+  /// 会话是否属于通用会话（Chat）；详情回来前的草稿键与入口隐藏用，
+  /// 详情加载后以宿主返回的 scope 为准。
+  final bool general;
+
+  /// 从搜索结果打开时定位到的轮次 id：到达后滚动并高亮该轮。
+  final String? initialTurnId;
   @override
   State<ConversationPage> createState() => _ConversationPageState();
 }
@@ -42,6 +53,10 @@ class _ConversationPageState extends State<ConversationPage>
   Timer? timer;
   ConversationDetail? detail;
   bool _cached = false;
+  String? _highlightTurnId;
+  final GlobalKey _highlightKey = GlobalKey();
+  bool _scrolledToHighlight = false;
+  int _highlightAttempts = 0;
   bool _checkedCache = false;
   DateTime? _savedAt;
   Future<void> _restore() async {
@@ -79,14 +94,32 @@ class _ConversationPageState extends State<ConversationPage>
   String? _pendingRequestId;
   String? _pendingSignature;
 
-  String get _draftKey => 'conv:${widget.session.profile.id}:${widget.id}';
+  /// 详情加载前用入口传入的范围，加载后以宿主返回的 scope 为准。
+  bool get _isGeneral => detail?.session.isGeneral ?? widget.general;
+
+  String get _draftKey => DraftKeys.conversation(
+    widget.session.profile.id,
+    _isGeneral ? 'general' : 'project',
+    widget.id,
+  );
+
+  /// 旧版按「设备 + 会话」存的草稿：项目会话保持可读，通用会话不去猜。
+  String? _readDraft() {
+    final draft = DraftStore.instance.read(_draftKey);
+    if (draft != null) return draft;
+    if (_isGeneral) return null;
+    return DraftStore.instance.read(
+      DraftKeys.legacyConversation(widget.session.profile.id, widget.id),
+    );
+  }
 
   @override
   void initState() {
     super.initState();
+    _highlightTurnId = widget.initialTurnId;
     WidgetsBinding.instance.addObserver(this);
     _uploader = AttachmentUploader(widget.session, onUpdate: _onUploadUpdate);
-    final draft = DraftStore.instance.read(_draftKey);
+    final draft = _readDraft();
     if (draft != null && draft.isNotEmpty) input.text = draft;
     input.addListener(_saveDraft);
     unawaited(_restore());
@@ -213,8 +246,9 @@ class _ConversationPageState extends State<ConversationPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused && detail?.session.running == true) {
-      _save(detail!, force: true);
+    if (state == AppLifecycleState.paused) {
+      if (detail?.session.running == true) _save(detail!, force: true);
+      unawaited(DraftStore.instance.flush());
     }
     if (state == AppLifecycleState.resumed) {
       resume();
@@ -225,12 +259,48 @@ class _ConversationPageState extends State<ConversationPage>
     }
   }
 
+  /// 从搜索命中打开：把目标轮次滚到可见位置（reverse 列表按索引估算后再 ensureVisible）。
+  void _scheduleHighlightScroll() {
+    final id = _highlightTurnId;
+    final data = detail;
+    if (id == null || data == null || _scrolledToHighlight) return;
+    if (_highlightAttempts >= 12) return;
+    final forwardIndex = data.turns.indexWhere((turn) => turn.id == id);
+    if (forwardIndex < 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _scrolledToHighlight) return;
+      final target = _highlightKey.currentContext;
+      if (target != null) {
+        _scrolledToHighlight = true;
+        unawaited(
+          Scrollable.ensureVisible(
+            target,
+            alignment: 0.2,
+            duration: const Duration(milliseconds: 200),
+          ),
+        );
+        return;
+      }
+      // 目标轮次尚未构建：reverse 列表里按倒序索引估算一次跳转，下一帧再确认。
+      _highlightAttempts++;
+      final itemIndex = data.turns.length - 1 - forwardIndex;
+      if (scroll.hasClients) {
+        final position = scroll.position;
+        final estimate = (itemIndex * 120.0).clamp(0.0, position.maxScrollExtent);
+        scroll.jumpTo(estimate);
+      }
+      _scheduleHighlightScroll();
+    });
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     timer?.cancel();
     if (detail?.session.running == true) _save(detail!, force: true);
     input.removeListener(_saveDraft);
+    // 离页前提交待写草稿（发送成功只清本次已提交的版本）。
+    unawaited(DraftStore.instance.flush());
     input.dispose();
     focusNode.dispose();
     scroll.dispose();
@@ -253,6 +323,7 @@ class _ConversationPageState extends State<ConversationPage>
           detail = data;
           error = null;
         });
+        _scheduleHighlightScroll();
       }
       if (!identical(data, previous)) _save(data);
     } on RemoteApiException catch (e) {
@@ -327,6 +398,305 @@ class _ConversationPageState extends State<ConversationPage>
     }
   }
 
+  bool _switchingTools = false;
+  bool _switchingModel = false;
+  bool _enqueueing = false;
+  String? _pendingEnqueueId;
+  String? _pendingEnqueueSignature;
+
+  /// 禁止切换工具开关的原因（运行中、有排队轮次、等待交互、切换请求未结束、离线）。
+  String? _toolsLockedReason(ConversationDetail data) {
+    if (widget.offline || error != null) return '离线';
+    if (_switchingTools) return '正在切换';
+    final session = data.session;
+    final reason = session.toolsLockedReason;
+    if (session.running || reason == 'running') return '回复进行中';
+    if (reason == 'queued' || data.queue.isNotEmpty) return '有排队轮次';
+    if (reason == 'pending' ||
+        session.pendingInteractionId != null ||
+        data.interactions.isNotEmpty) {
+      return '等待交互处理';
+    }
+    if (session.toolsLocked) return '暂不可切换';
+    if (sending) return '正在发送';
+    return null;
+  }
+
+  /// 运行中、等待交互、切换未结束或离线时禁止切换模型。
+  String? _modelLockedReason(ConversationDetail data) {
+    if (widget.offline || error != null) return '离线';
+    if (_switchingModel) return '正在切换';
+    final session = data.session;
+    if (session.running || session.toolsLockedReason == 'running') {
+      return '回复进行中';
+    }
+    if (session.toolsLockedReason == 'pending' ||
+        session.pendingInteractionId != null ||
+        data.interactions.isNotEmpty) {
+      return '等待交互处理';
+    }
+    if (session.toolsLockedReason == 'queued' || data.queue.isNotEmpty) {
+      return '有排队轮次';
+    }
+    if (sending) return '正在发送';
+    return null;
+  }
+
+  Future<void> _setModel() async {
+    final current = detail;
+    if (current == null || _switchingModel) return;
+    final locked = _modelLockedReason(current);
+    if (locked != null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('暂不能切换模型：$locked')));
+      return;
+    }
+    setState(() => _switchingModel = true);
+    try {
+      final options = await widget.session.listModels();
+      if (!mounted) return;
+      final picked = await showModelPicker(
+        context,
+        options: options,
+        channelId: current.session.channelId,
+        modelId: current.session.modelId,
+      );
+      if (picked == null || !mounted) return;
+      if (picked.channelId == current.session.channelId &&
+          picked.modelId == current.session.modelId) {
+        return;
+      }
+      final updated = await widget.session.setConversationModel(
+        widget.id,
+        picked.channelId,
+        picked.modelId,
+        expectedChannelId: current.session.channelId,
+        expectedModelId: current.session.modelId,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已切换模型：${picked.displayLabel}')),
+      );
+      if (updated.id.isNotEmpty) {
+        // 以宿主返回的摘要为准刷新界面。
+        unawaited(refresh());
+      }
+    } catch (e) {
+      if (mounted) {
+        final message = e is RemoteApiException
+            ? switch (e.code) {
+                'REMOTE_STATE_CHANGED' => '模型或会话状态已变化，已刷新电脑端状态',
+                'SESSION_BUSY' => '当前轮次结束或处理完弹窗后再切换模型',
+                'REMOTE_METHOD_UNKNOWN' => '电脑端版本不支持切换模型，请更新电脑端',
+                _ => '切换模型失败：${e.message}',
+              }
+            : '切换模型失败：$e';
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      }
+    } finally {
+      if (mounted) setState(() => _switchingModel = false);
+      // 无论成功失败都重新读取宿主状态，不把未知结果显示成成功。
+      await refresh();
+    }
+  }
+
+  /// 发送 / 入队成功后只清除**本次提交的版本**：请求期间用户继续输入的新内容与草稿保留。
+  ///
+  /// 比较的是 trim 后的文本：输入仍等于提交版本才清空输入框与草稿；已变化则不动
+  /// （草稿由输入监听实时写入，保留用户新增的内容）。
+  void _clearSubmittedDraft(String submitted, {bool legacy = false}) {
+    if (input.text.trim() == submitted) {
+      input.clear();
+      DraftStore.instance.clear(_draftKey);
+      if (legacy && !_isGeneral) {
+        DraftStore.instance.clear(
+          DraftKeys.legacyConversation(widget.session.profile.id, widget.id),
+        );
+      }
+    }
+    unawaited(DraftStore.instance.flush());
+  }
+
+  /// 运行中追加一条排队消息：绑定当前轮次，由电脑端唯一队列调度。
+  /// 入队失败（如轮次已结束）保留草稿，不转成即时发送。
+  Future<void> _enqueue() async {
+    final current = detail;
+    final text = input.text.trim();
+    if (current == null || _enqueueing) return;
+    if (text.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('先输入要排队的文字')));
+      return;
+    }
+    if (!current.session.running) return;
+    final runId = current.session.activeRunId;
+    if (runId == null || runId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('当前轮次已结束，请直接发送或刷新')),
+      );
+      return;
+    }
+    if (_pendingEnqueueId == null || _pendingEnqueueSignature != '$runId|$text') {
+      _pendingEnqueueId = newRequestId();
+      _pendingEnqueueSignature = '$runId|$text';
+    }
+    setState(() => _enqueueing = true);
+    try {
+      final result = await widget.session.enqueueConversation(
+        widget.id,
+        runId,
+        text,
+        requestId: _pendingEnqueueId!,
+      );
+      _pendingEnqueueId = null;
+      _pendingEnqueueSignature = null;
+      if (!mounted) return;
+      // 按宿主的真实结果提示：queued / sending 才算排队中；已发出（sent）与已被移除
+      // （removed）都不是排队成功，不自动重新入队，也不误报已发送。
+      switch (result.status) {
+        case 'removed':
+          // 电脑端已从队列移除：保留草稿由用户决定是否重发；不自动重入队。
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('这条消息已被电脑端移除，未发送；草稿已保留')),
+          );
+        case 'sent':
+          // 重试命中了先前已发出的同一条：不再排队，按已发出提示并清提交版本。
+          _clearSubmittedDraft(text);
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('这条消息已发出，不再排队')),
+          );
+        default:
+          _clearSubmittedDraft(text);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                result.status == 'sending'
+                    ? '电脑端正在发送这条排队消息'
+                    : '已加入电脑端排队，按顺序发送',
+              ),
+            ),
+          );
+      }
+    } catch (e) {
+      if (mounted) {
+        final message = e is RemoteApiException
+            ? switch (e.code) {
+                'REMOTE_RUN_STALE' => '本轮已结束，未加入排队；草稿已保留，可直接发送',
+                'REMOTE_METHOD_UNKNOWN' => '电脑端版本不支持运行中追加，请等本轮结束',
+                _ => '加入排队失败：${e.message}（草稿已保留）',
+              }
+            : '加入排队失败：$e（草稿已保留）';
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      }
+    } finally {
+      if (mounted) setState(() => _enqueueing = false);
+      await refresh();
+    }
+  }
+
+  Future<void> _setTools(bool enabled) async {
+    final current = detail;
+    if (current == null || _switchingTools) return;
+    final target = enabled ? 'auto' : 'off';
+    if ((current.session.tools == 'auto') == enabled) return;
+    if (_toolsLockedReason(current) != null) return;
+    if (!enabled) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('关闭工具？'),
+          content: const Text('关闭后本会话的临时目录授权与执行许可会撤销，重新开启不会恢复旧授权。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('关闭工具'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    setState(() => _switchingTools = true);
+    try {
+      await widget.session.setConversationTools(
+        widget.id,
+        target,
+        expectedTools: current.session.tools ?? 'off',
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(target == 'auto' ? '已开启工具' : '已关闭工具')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        final message = e is RemoteApiException
+            ? switch (e.code) {
+                'REMOTE_STATE_CHANGED' => '会话状态已变化，已重新读取电脑端状态',
+                'SESSION_BUSY' => '会话正忙，等当前轮次结束再切换',
+                'CAPABILITY_UNAVAILABLE' => '当前会话不支持切换工具',
+                'REMOTE_METHOD_UNKNOWN' => '电脑端版本不支持切换工具，请更新电脑端',
+                'REMOTE_SESSION_UNAVAILABLE' => '会话已删除或不可访问',
+                _ => '切换失败：${e.message}',
+              }
+            : '切换失败：$e';
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      }
+    } finally {
+      if (mounted) setState(() => _switchingTools = false);
+      // 无论成功失败都重新读取宿主状态：不能把未知结果显示成成功。
+      await refresh();
+    }
+  }
+
+  /// 停止当前轮次：必须带 sessionId 与 runId 精确匹配，旧轮次不会误停新回复。
+  Future<void> _stop() async {
+    final current = detail;
+    if (current == null) return;
+    final runId = current.session.activeRunId;
+    if (runId == null || runId.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('当前没有可停止的回复')));
+      await refresh();
+      return;
+    }
+    try {
+      await widget.session.stopConversation(widget.id, runId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('已请求停止当前回复')));
+    } catch (e) {
+      if (!mounted) return;
+      final message = e is RemoteApiException
+          ? switch (e.code) {
+              'REMOTE_RUN_STALE' => '该轮次已结束，未影响新的回复',
+              'REMOTE_METHOD_UNKNOWN' => '电脑端版本不支持停止，请更新电脑端',
+              'REMOTE_SESSION_UNAVAILABLE' => '会话已删除或不可访问',
+              _ => '停止失败：${e.message}',
+            }
+          : '停止失败：$e';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    } finally {
+      await refresh();
+    }
+  }
+
   Future<void> send() async {
     final text = input.text.trim();
     if (_cached || sending || text.isEmpty || detail == null) return;
@@ -353,8 +723,7 @@ class _ConversationPageState extends State<ConversationPage>
       _pendingRequestId = null;
       _pendingSignature = null;
       if (!mounted) return;
-      input.clear();
-      DraftStore.instance.clear(_draftKey);
+      _clearSubmittedDraft(text, legacy: true);
       setState(() => _attachments.clear());
       if (scroll.hasClients) scroll.jumpTo(0);
     } catch (e) {
@@ -556,6 +925,7 @@ class _ConversationPageState extends State<ConversationPage>
                       sessionId: widget.id,
                       turnId: turn.id,
                       index: index,
+                      includeGeneral: _isGeneral,
                     ),
                   ),
                 );
@@ -574,13 +944,15 @@ class _ConversationPageState extends State<ConversationPage>
               child: Text(formatMessageTime(sentAt), style: timeStyle),
             ),
         ],
-        if (turn.changes.isNotEmpty)
+        // Chat 隐藏项目改动入口（通用会话没有项目）。
+        if (turn.changes.isNotEmpty && !_isGeneral)
           _TurnChangesRow(turn: turn, onOpen: () => _openTurnChanges(turn)),
         for (final entry in interactions)
           InteractionCard(
             key: ValueKey(entry.id),
             entry: entry,
             showTask: false,
+            onStop: entry.isHostConfirm ? _stop : null,
             onRespond: (decision, {answers, feedback}) => respond(
               entry,
               decision: decision.isEmpty ? null : decision,
@@ -611,6 +983,18 @@ class _ConversationPageState extends State<ConversationPage>
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          if (data != null && widget.session.supportsModelSelect)
+            Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: TextButton(
+                onPressed: () => _setModel(),
+                child: Text(
+                  data.session.modelId ?? '默认模型',
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelLarge,
+                ),
+              ),
+            ),
           IconButton(
             tooltip: '刷新',
             onPressed: refresh,
@@ -642,8 +1026,28 @@ class _ConversationPageState extends State<ConversationPage>
                       keyboardDismissBehavior:
                           ScrollViewKeyboardDismissBehavior.onDrag,
                       itemCount: data.turns.length,
-                      itemBuilder: (context, i) =>
-                          _buildTurnItem(context, data, i),
+                      itemBuilder: (context, i) {
+                        final forwardIndex = data.turns.length - 1 - i;
+                        final turnId = data.turns[forwardIndex].id;
+                        final child = _buildTurnItem(context, data, i);
+                        if (turnId == _highlightTurnId) {
+                          // 只有被定位的那一轮挂全局键：用来滚到可见位置并高亮。
+                          return Container(
+                            key: ValueKey('turn-highlight-$turnId'),
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primaryContainer
+                                  .withValues(alpha: 0.35),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 4,
+                            ),
+                            child: KeyedSubtree(key: _highlightKey, child: child),
+                          );
+                        }
+                        return child;
+                      },
                     ),
             ),
             if (data != null && !_cached)
@@ -654,12 +1058,72 @@ class _ConversationPageState extends State<ConversationPage>
                     if (data.session.pendingInteractionId != null &&
                         data.interactions.isEmpty)
                       Text('电脑端有确认项，请稍后刷新', style: theme.textTheme.labelSmall),
+                    if (data.queue.isNotEmpty)
+                      _QueueSummary(items: data.queue, paused: data.queuePaused),
+                    if (_isGeneral &&
+                        widget.session.supportsSetTools) ...[
+                      Row(
+                        children: [
+                          ToolsSwitch(
+                            value: data.session.toolsEnabled,
+                            onChanged: _toolsLockedReason(data) == null
+                                ? _setTools
+                                : null,
+                            lockedReason: _toolsLockedReason(data),
+                            compact: true,
+                          ),
+                          const Spacer(),
+                          if (data.session.running &&
+                              widget.session.supportsStop)
+                            TextButton.icon(
+                              onPressed: _stop,
+                              icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                              label: const Text('停止'),
+                            ),
+                        ],
+                      ),
+                    ] else if (data.session.running &&
+                        !_isGeneral &&
+                        widget.session.supportsStop)
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          onPressed: _stop,
+                          icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                          label: const Text('停止'),
+                        ),
+                      ),
+                    if (data.session.running &&
+                        widget.session.supportsEnqueue)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '回复进行中：可直接排队，电脑端按顺序发送',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                            TextButton.icon(
+                              // 输入内容不触发父级重建：按钮保持可点，空内容在 _enqueue 里提示。
+                              onPressed: _enqueueing ? null : _enqueue,
+                              icon: const Icon(Icons.queue_play_next, size: 18),
+                              label: const Text('排队发送'),
+                            ),
+                          ],
+                        ),
+                      ),
                     ChatComposer(
                       controller: input,
                       focusNode: focusNode,
                       busy: sending || _hasUploading,
                       onSend: data.session.running ? null : send,
-                      attachmentsEnabled: widget.session.supportsAttachments,
+                      // 首版通用会话隐藏上传入口（不借用当前项目上传链路）。
+                      attachmentsEnabled: widget.session.supportsAttachments &&
+                          !_isGeneral,
                       attachments: _attachments,
                       onAttach: _pickAttachments,
                       onRemoveAttachment: _removeAttachment,
@@ -706,6 +1170,45 @@ class _TurnChangesRow extends StatelessWidget {
             ),
           ),
           TextButton(onPressed: onOpen, child: const Text('查看改动')),
+        ],
+      ),
+    );
+  }
+}
+
+/// 电脑端该会话的排队快照：显示条目、顺序与发送状态（与桌面同一个队列）。
+class _QueueSummary extends StatelessWidget {
+  const _QueueSummary({required this.items, required this.paused});
+  final List<RemoteQueueItem> items;
+  final bool paused;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '排队中 · ${items.length}${paused ? '（已暂停）' : ''}',
+            style: theme.textTheme.labelMedium,
+          ),
+          for (final (index, item) in items.indexed)
+            Text(
+              '${index + 1}. ${item.text}${item.isSending ? ' · 正在发送' : ''}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
         ],
       ),
     );

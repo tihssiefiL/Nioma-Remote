@@ -496,6 +496,9 @@ class RemoteInteractionEntry {
   final List<String> verification;
   final List<String> risks;
 
+  /// host_confirm：需要电脑端确认的事项（目录授权 / 系统安装审批，不含路径与命令参数）。
+  final String title;
+
   const RemoteInteractionEntry({
     required this.id,
     required this.kind,
@@ -523,11 +526,15 @@ class RemoteInteractionEntry {
     this.scope = const <String>[],
     this.verification = const <String>[],
     this.risks = const <String>[],
+    this.title = '',
   });
 
   bool get isApproval => kind == 'approval';
   bool get isAskUser => kind == 'ask_user';
   bool get isPlan => kind == 'plan';
+
+  /// 仅电脑可处理：手机只显示「请在电脑端确认」与停止，不复用普通审批按钮。
+  bool get isHostConfirm => kind == 'host_confirm';
   String get riskLabel => remoteApprovalRiskLabels[risk] ?? risk;
   bool get isDenied => isApproval && risk == 'denied';
   bool get expired => DateTime.now().millisecondsSinceEpoch >= expiresAt;
@@ -585,6 +592,7 @@ class RemoteInteractionEntry {
       scope: _asStringList(json['scope']),
       verification: _asStringList(json['verification']),
       risks: _asStringList(json['risks']),
+      title: _asString(json['title']),
     );
   }
 }
@@ -926,6 +934,123 @@ class RemoteHelloInfo {
       has('turn-changes') &&
       methods.contains('changes/list') &&
       methods.contains('changes/get');
+
+  /// 电脑声明支持通用会话（Chat 标签、工具开关、普通会话停止）。
+  bool get supportsGeneralSessions => has('general-sessions');
+
+  /// 远程切换通用会话工具开关（sessions/setTools）。
+  bool get supportsSetTools =>
+      supportsGeneralSessions && methods.contains('sessions/setTools');
+
+  /// 远程停止普通会话当前轮次（sessions/stop）。
+  bool get supportsStop =>
+      supportsGeneralSessions && methods.contains('sessions/stop');
+
+  /// 手机可查询可用模型并切换会话模型（models/list、sessions/setModel）。
+  bool get supportsModelSelect =>
+      has('model-select') &&
+      methods.contains('models/list') &&
+      methods.contains('sessions/setModel');
+
+  /// 运行中可向电脑端唯一队列追加一条消息（sessions/enqueue）。
+  bool get supportsEnqueue =>
+      has('queue-append') && methods.contains('sessions/enqueue');
+
+  /// 电脑端支持会话搜索（标题与已落盘正文，sessions/search）。
+  bool get supportsSearch =>
+      has('session-search') && methods.contains('sessions/search');
+}
+
+/// 电脑端返回的一条搜索命中（标题或正文片段，不含思维链与差异正文）。
+class RemoteSearchHit {
+  final String sessionId;
+  final String title;
+  final String scope;
+  final String projectId;
+  final String? turnId;
+  final String snippet;
+  final int updatedAt;
+
+  const RemoteSearchHit({
+    required this.sessionId,
+    required this.title,
+    this.scope = 'project',
+    this.projectId = '',
+    this.turnId,
+    this.snippet = '',
+    this.updatedAt = 0,
+  });
+
+  bool get isGeneral => scope == 'general';
+
+  factory RemoteSearchHit.fromJson(Map<String, dynamic> json) =>
+      RemoteSearchHit(
+        sessionId: _asString(json['sessionId']),
+        title: _asString(json['title'], '未命名对话'),
+        scope: _asString(json['scope'], 'project'),
+        projectId: _asString(json['projectId']),
+        turnId: json['turnId'] is String && (json['turnId'] as String).isNotEmpty
+            ? json['turnId'] as String
+            : null,
+        snippet: _asString(json['snippet']),
+        updatedAt: _asInt(json['updatedAt']),
+      );
+}
+
+/// 手机可选的模型：只有渠道/模型标识与展示名，不含 Key 或完整配置。
+class RemoteModelOption {
+  final String channelId;
+  final String channelLabel;
+  final String provider;
+  final String modelId;
+  final String label;
+  final bool available;
+
+  const RemoteModelOption({
+    required this.channelId,
+    required this.channelLabel,
+    required this.provider,
+    required this.modelId,
+    required this.label,
+    this.available = true,
+  });
+
+  String get key => '$channelId::$modelId';
+
+  /// 同名模型用渠道名区分。
+  String get displayLabel => '$label · $channelLabel';
+
+  factory RemoteModelOption.fromJson(Map<String, dynamic> json) =>
+      RemoteModelOption(
+        channelId: _asString(json['channelId']),
+        channelLabel: _asString(json['channelLabel'], '未命名渠道'),
+        provider: _asString(json['provider']),
+        modelId: _asString(json['modelId']),
+        label: _asString(json['label'], _asString(json['modelId'])),
+        available: json['available'] != false,
+      );
+}
+
+/// 会话排队中的一条消息（首版只追加文字）。
+class RemoteQueueItem {
+  final String id;
+  final String text;
+  final String status; // queued | sending
+
+  const RemoteQueueItem({
+    required this.id,
+    required this.text,
+    this.status = 'queued',
+  });
+
+  bool get isSending => status == 'sending';
+
+  factory RemoteQueueItem.fromJson(Map<String, dynamic> json) =>
+      RemoteQueueItem(
+        id: _asString(json['id']),
+        text: _asString(json['text']),
+        status: _asString(json['status'], 'queued'),
+      );
 }
 
 /// 桌面附件元信息（历史消息与上传结果共用）：只有名称、类型与大小，不含正文。

@@ -31,7 +31,25 @@ class DesktopSession {
   RemoteHelloInfo? get hello => _hello;
   bool get supportsAttachments => _hello?.supportsAttachments ?? false;
   bool get supportsTurnChanges => _hello?.supportsTurnChanges ?? false;
+  bool get supportsGeneralSessions => _hello?.supportsGeneralSessions ?? false;
+  bool get supportsSetTools => _hello?.supportsSetTools ?? false;
+  bool get supportsStop => _hello?.supportsStop ?? false;
+  bool get supportsModelSelect => _hello?.supportsModelSelect ?? false;
+  bool get supportsEnqueue => _hello?.supportsEnqueue ?? false;
+  bool get supportsSearch => _hello?.supportsSearch ?? false;
   RemoteAttachmentLimits? get attachmentLimits => _hello?.attachments;
+
+  /// 确保已完成握手（hello），拿到能力声明；旧电脑不返回 capabilities 时为空列表。
+  Future<RemoteHelloInfo> _helloInfo() async {
+    final cached = _hello;
+    if (cached != null) return cached;
+    if (_api == null) {
+      await (_opening ??= _open().whenComplete(() => _opening = null));
+    } else {
+      _hello = RemoteHelloInfo.fromJson(asJsonMap(await _rpc('hello')));
+    }
+    return _hello ?? const RemoteHelloInfo(protocolVersion: 0);
+  }
 
   void dispose() {
     _disposed = true;
@@ -97,18 +115,36 @@ class DesktopSession {
   }
 
   Future<ConversationList> conversations() async {
+    // 只有明确声明 general-sessions 的电脑才显式要通用会话；旧电脑保持原项目范围。
+    final info = await _helloInfo();
     try {
-      return ConversationList.parse(asJsonMap(await _rpc('sessions/list')));
+      return ConversationList.parse(
+        asJsonMap(
+          await _rpc(
+            'sessions/list',
+            info.supportsGeneralSessions
+                ? <String, dynamic>{'includeGeneral': true}
+                : null,
+          ),
+        ),
+      );
     } on RemoteApiException catch (e) {
       if (e.code == 'REMOTE_METHOD_UNKNOWN') return const ConversationList();
       rethrow;
     }
   }
 
-  Future<ConversationDetail> conversation(String id) async =>
-      ConversationDetail(
-        asJsonMap(await _rpc('sessions/get', {'sessionId': id})),
-      );
+  Future<ConversationDetail> conversation(String id) async {
+    final info = await _helloInfo();
+    return ConversationDetail(
+      asJsonMap(
+        await _rpc('sessions/get', {
+          'sessionId': id,
+          if (info.supportsGeneralSessions) 'includeGeneral': true,
+        }),
+      ),
+    );
+  }
 
   Future<ConversationDetail> watchConversation(
     ConversationDetail previous,
@@ -120,6 +156,7 @@ class DesktopSession {
         {
           'sessionId': previous.session.id,
           'cursor': previous.cursor,
+          if (previous.session.isGeneral) 'includeGeneral': true,
           if (last != null && last.status == 'running' && last.id.isNotEmpty)
             'liveRunId': last.id,
         },
@@ -132,22 +169,36 @@ class DesktopSession {
     return ConversationDetail(data, previous: previous);
   }
 
+  /// 发送消息：[projectId] 为空表示通用会话（需显式传 [scope] = 'general'）。
+  /// 新建通用会话可带初始 [tools]（auto / off）；已有会话不接受 tools。
   Future<String> sendConversation(
-    String projectId,
+    String? projectId,
     String content, {
     String? sessionId,
+    String? scope,
+    String? tools,
+    String? channelId,
+    String? modelId,
     List<String> attachmentIds = const <String>[],
     String? draftId,
     String? requestId,
   }) async {
     final response = asJsonMap(
-      await _rpc('sessions/send', {
-        'projectId': projectId,
-        'content': content,
-        if (sessionId != null) 'sessionId': sessionId,
-        if (attachmentIds.isNotEmpty) 'attachmentIds': attachmentIds,
-        if (draftId != null) 'draftId': draftId,
-      }, requestId),
+      await _rpc(
+        'sessions/send',
+        {
+          if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
+          if (scope != null) 'scope': scope,
+          if (tools != null) 'tools': tools,
+          if (channelId != null) 'channelId': channelId,
+          if (modelId != null) 'modelId': modelId,
+          'content': content,
+          if (sessionId != null) 'sessionId': sessionId,
+          if (attachmentIds.isNotEmpty) 'attachmentIds': attachmentIds,
+          if (draftId != null) 'draftId': draftId,
+        },
+        requestId,
+      ),
     );
     final id = response['sessionId'] as String;
     // 新会话的草稿附件落盘后会换 ID，按发送结果的会话、轮次与附件顺序关联。
@@ -182,6 +233,7 @@ class DesktopSession {
     RemoteAttachmentInfo item, {
     required bool Function() cancelled,
     required void Function(double) progress,
+    bool includeGeneral = false,
   }) async {
     if (item.size <= 0 || item.size > 20 * 1024 * 1024) {
       throw const FormatException('文件大小无效');
@@ -203,6 +255,7 @@ class DesktopSession {
             'turnId': turnId,
             'attachmentId': item.id,
             'offset': offset,
+            if (includeGeneral) 'includeGeneral': true,
           }),
         );
       } on RemoteApiException catch (e) {
@@ -404,6 +457,115 @@ class DesktopSession {
     ];
   }
 
+  /// 切换通用会话的工具开关：幂等设置目标值；expectedTools 与宿主不一致时报错刷新。
+  Future<Conversation> setConversationTools(
+    String sessionId,
+    String tools, {
+    String? expectedTools,
+  }) async {
+    final result = await _rpc('sessions/setTools', {
+      'sessionId': sessionId,
+      'tools': tools,
+      if (expectedTools != null) 'expectedTools': expectedTools,
+    });
+    return Conversation(asJsonMap(result));
+  }
+
+  /// 会话搜索：范围（当前标签）、项目与归档过滤，游标分页；返回命中摘要与可用的 turnId。
+  Future<({List<RemoteSearchHit> items, String? nextCursor})>
+  searchConversations({
+    required String query,
+    String? scope,
+    String? projectId,
+    String archived = 'active',
+    String? cursor,
+    int? limit,
+  }) async {
+    final info = await _helloInfo();
+    final result = asJsonMap(
+      await _rpc('sessions/search', {
+        'query': query,
+        if (scope != null) 'scope': scope,
+        if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
+        'archived': archived,
+        if (cursor != null) 'cursor': cursor,
+        if (limit != null) 'limit': limit,
+        if (info.supportsGeneralSessions) 'includeGeneral': true,
+      }),
+    );
+    final raw = result['items'];
+    return (
+      items: [
+        for (final item in raw is List ? raw : const [])
+          if (item is Map) RemoteSearchHit.fromJson(asJsonMap(item)),
+      ],
+      nextCursor: result['nextCursor'] is String
+          ? result['nextCursor'] as String
+          : null,
+    );
+  }
+
+  /// 电脑当前可用模型列表（只含渠道与模型标识/展示名/可用状态）。
+  Future<List<RemoteModelOption>> listModels() async {
+    final result = asJsonMap(await _rpc('models/list'));
+    final items = result['items'];
+    if (items is! List) return const <RemoteModelOption>[];
+    return [
+      for (final item in items)
+        if (item is Map) RemoteModelOption.fromJson(asJsonMap(item)),
+    ];
+  }
+
+  /// 切换某个会话的模型：只改该会话；期望值与宿主不一致时返回 REMOTE_STATE_CHANGED。
+  Future<Conversation> setConversationModel(
+    String sessionId,
+    String channelId,
+    String modelId, {
+    String? expectedChannelId,
+    String? expectedModelId,
+  }) async {
+    final result = await _rpc('sessions/setModel', {
+      'sessionId': sessionId,
+      'channelId': channelId,
+      'modelId': modelId,
+      if (expectedChannelId != null) 'expectedChannelId': expectedChannelId,
+      if (expectedModelId != null) 'expectedModelId': expectedModelId,
+    });
+    return Conversation(asJsonMap(result));
+  }
+
+  /// 运行中追加一条排队消息：绑定当前轮次与请求标识，由电脑端唯一队列调度。
+  Future<({String queueId, int position, String status})> enqueueConversation(
+    String sessionId,
+    String runId,
+    String content, {
+    required String requestId,
+  }) async {
+    final result = asJsonMap(
+      await _rpc('sessions/enqueue', {
+        'sessionId': sessionId,
+        'runId': runId,
+        'requestId': requestId,
+        'content': content,
+      }),
+    );
+    return (
+      queueId: result['queueId'] is String ? result['queueId'] as String : '',
+      position: result['position'] is num
+          ? (result['position'] as num).toInt()
+          : 0,
+      status: result['status'] is String ? result['status'] as String : 'queued',
+    );
+  }
+
+  /// 停止普通会话当前轮次：必须带 sessionId 与 runId，轮次已变时宿主返回 REMOTE_RUN_STALE。
+  Future<bool> stopConversation(String sessionId, String runId) async {
+    final result = asJsonMap(
+      await _rpc('sessions/stop', {'sessionId': sessionId, 'runId': runId}),
+    );
+    return result['stopped'] == true;
+  }
+
   /// 重命名项目：只改显示名，返回更新后的项目摘要。
   Future<RemoteProjectSummary> renameProject(
     String projectId,
@@ -473,10 +635,12 @@ class DesktopSession {
     String? projectId,
     String? sessionId,
   }) async {
+    final info = await _helloInfo();
     final params = <String, dynamic>{
       if (taskId != null && taskId.isNotEmpty) 'taskId': taskId,
       if (projectId != null && projectId.isNotEmpty) 'projectId': projectId,
       if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+      if (info.supportsGeneralSessions) 'includeGeneral': true,
     };
     final result = await _optionalList(
       'interactions/list',

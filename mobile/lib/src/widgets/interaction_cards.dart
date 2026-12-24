@@ -4,13 +4,14 @@ import '../format.dart';
 import '../models.dart';
 import 'approval_card.dart';
 
-/// 待处理交互的统一入口：按 `kind` 渲染审批卡、提问卡或方案确认卡。
+/// 待处理交互的统一入口：按 `kind` 渲染审批卡、提问卡、方案确认卡或「请在电脑端确认」。
 class InteractionCard extends StatelessWidget {
   const InteractionCard({
     super.key,
     required this.entry,
     required this.onRespond,
     this.showTask = true,
+    this.onStop,
   });
 
   final RemoteInteractionEntry entry;
@@ -22,8 +23,18 @@ class InteractionCard extends StatelessWidget {
   onRespond;
   final bool showTask;
 
+  /// 仅电脑可处理的事项（目录授权 / 系统安装审批）：只提供停止当前轮次。
+  final Future<void> Function()? onStop;
+
   @override
   Widget build(BuildContext context) {
+    if (entry.isHostConfirm) {
+      return HostConfirmCard(
+        key: ValueKey(entry.id),
+        entry: entry,
+        onStop: onStop,
+      );
+    }
     if (entry.isAskUser) {
       return AskUserCard(
         key: ValueKey(entry.id),
@@ -44,6 +55,64 @@ class InteractionCard extends StatelessWidget {
       entry: entry,
       showTask: showTask,
       onDecide: (decision) => onRespond(decision),
+    );
+  }
+}
+
+/// 目录授权请求 / 系统软件安装与服务审批：只能在电脑端确认。
+///
+/// 手机不得复用普通命令的批准按钮：这里只展示状态与可用的停止操作。
+class HostConfirmCard extends StatelessWidget {
+  const HostConfirmCard({super.key, required this.entry, this.onStop});
+
+  final RemoteInteractionEntry entry;
+  final Future<void> Function()? onStop;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card.filled(
+      margin: const EdgeInsets.only(bottom: 10),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.computer_outlined,
+                  size: 18,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    entry.title.isEmpty ? '需要电脑端确认' : entry.title,
+                    style: theme.textTheme.titleSmall,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '请在电脑端确认',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            if (onStop != null)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: () => onStop!(),
+                  icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                  label: const Text('停止'),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }

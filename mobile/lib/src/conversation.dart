@@ -4,9 +4,28 @@ class Conversation {
   final String id, projectId, title;
   final String? workerTaskId, lastRunId, pendingInteractionId;
 
+  /// 会话范围：`general`（Chat 标签）或 `project`。旧版电脑不返回该字段，按项目处理。
+  final String scope;
+
+  /// 通用会话的工具开关（`auto` / `off`）；项目会话为 null。
+  final String? tools;
+
+  /// 工具开关当前是否禁止切换（运行中 / 有待处理交互）。
+  final bool toolsLocked;
+
+  /// 工具开关被锁定的原因（`running` / `pending` / `queued`）。
+  final String? toolsLockedReason;
+
+  /// 当前活跃轮次 id：`sessions/stop` 必须带上它做精确匹配，空闲时为 null。
+  final String? activeRunId;
+
   /// `lastRunId` 对应轮次的真实终态（run-status 能力）；旧版电脑为 null。
   final String? lastRunStatus;
   final bool running;
+
+  /// 会话当前绑定的渠道与模型（model-select 能力）；旧版电脑不返回。
+  final String? channelId;
+  final String? modelId;
 
   /// 星标标记：纯标记，不影响顺序与归档。
   final bool starred;
@@ -28,12 +47,37 @@ class Conversation {
       lastRunStatus = json['lastRunStatus'] is String
           ? json['lastRunStatus'] as String
           : null,
+      scope = json['scope'] == 'general' ? 'general' : 'project',
+      tools = json['tools'] == 'off'
+          ? 'off'
+          : (json['tools'] == 'auto' ? 'auto' : null),
+      toolsLocked = json['toolsLocked'] == true,
+      toolsLockedReason = json['toolsLockedReason'] is String
+          ? json['toolsLockedReason'] as String
+          : null,
+      activeRunId = json['activeRunId'] is String &&
+              (json['activeRunId'] as String).isNotEmpty
+          ? json['activeRunId'] as String
+          : null,
       running = json['running'] == true,
+      channelId = json['channelId'] is String &&
+              (json['channelId'] as String).isNotEmpty
+          ? json['channelId'] as String
+          : null,
+      modelId = json['modelId'] is String && (json['modelId'] as String).isNotEmpty
+          ? json['modelId'] as String
+          : null,
       starred = json['starred'] == true,
       updatedAt = json['updatedAt'] is num
           ? (json['updatedAt'] as num).toInt()
           : 0,
       archived = json['archived'] is bool ? json['archived'] as bool : null;
+
+  /// 是否为通用会话（Chat）：无项目、可切换工具开关。
+  bool get isGeneral => scope == 'general';
+
+  /// 工具是否开启（通用会话 `auto`）；旧纯对话与关闭后为 false。
+  bool get toolsEnabled => tools == 'auto';
 }
 
 class ConversationList {
@@ -106,6 +150,10 @@ class ConversationDetail {
   final List<ConversationTurn> turns;
   final String? cursor;
   final List<RemoteInteractionEntry> interactions;
+
+  /// 电脑端该会话的排队快照（queue-append 能力）：排队项与是否暂停。
+  final List<RemoteQueueItem> queue;
+  final bool queuePaused;
   ConversationDetail(Map<String, dynamic> data, {ConversationDetail? previous})
     : session = Conversation(asJsonMap(data['session'])),
       cursor = data['cursor'] as String?,
@@ -113,7 +161,19 @@ class ConversationDetail {
         for (final entry in data['interactions'] as List? ?? const [])
           RemoteInteractionEntry.fromJson(asJsonMap(entry)),
       ],
+      queue = _queue(data['queue']),
+      queuePaused = data['queue'] is Map && asJsonMap(data['queue'])['paused'] == true,
       turns = _turns(data, previous);
+
+  static List<RemoteQueueItem> _queue(Object? raw) {
+    if (raw is! Map) return const <RemoteQueueItem>[];
+    final items = asJsonMap(raw)['items'];
+    if (items is! List) return const <RemoteQueueItem>[];
+    return [
+      for (final item in items)
+        if (item is Map) RemoteQueueItem.fromJson(asJsonMap(item)),
+    ];
+  }
 
   static List<ConversationTurn> _turns(
     Map<String, dynamic> data,

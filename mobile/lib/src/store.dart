@@ -1,4 +1,5 @@
 import 'conversation_cache.dart';
+import 'drafts.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'models.dart';
@@ -76,6 +77,9 @@ class ProfileRepository {
     final list = await loadAll();
     for(final profile in list.where((item)=>item.id==id)){
       await ConversationCache(store,profile).remove();
+      // 解除配对：清掉这台设备的草稿记录（含旧键）。
+      DraftStore.instance.clearDevice(profile.id);
+      await DraftStore.instance.flush();
     }
     await store.write(storageKey, encodeProfiles(list.where((item) => item.id != id).toList()));
   }

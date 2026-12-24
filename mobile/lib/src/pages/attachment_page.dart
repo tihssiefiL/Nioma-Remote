@@ -15,11 +15,15 @@ class AttachmentPage extends StatefulWidget {
     required this.sessionId,
     required this.turnId,
     required this.index,
+    this.includeGeneral = false,
   });
   final DesktopSession session;
   final String sessionId, turnId;
   final int index;
   final RemoteAttachmentInfo item;
+
+  /// 通用会话（Chat）的历史附件读取需要显式允许。
+  final bool includeGeneral;
   @override
   State<AttachmentPage> createState() => _AttachmentPageState();
 }
@@ -47,6 +51,7 @@ class _AttachmentPageState extends State<AttachmentPage> {
         progress: (p) {
           if (mounted) setState(() => _progress = p);
         },
+        includeGeneral: widget.includeGeneral,
       );
       if (!mounted) return;
       if (!item.isImage &&
