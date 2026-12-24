@@ -95,12 +95,19 @@ class RemoteApiClient {
       );
     }
 
+    final params = body['params'];
+    final longPoll =
+        path == '/v1/rpc' &&
+        body['method'] == 'sessions/get' &&
+        params is Map &&
+        params['cursor'] != null;
     try {
       await IrohNet.connect(endpointId, ticket).timeout(timeout);
       final envelope = await IrohNet.request(
         endpointId,
         _wirePath(path),
         jsonEncode(body),
+        longPoll: longPoll,
       ).timeout(timeout);
       if (envelope['ok'] != true) {
         final error = envelope['error'];
@@ -125,6 +132,11 @@ class RemoteApiClient {
       record(ok: false, code: 'TIMEOUT', message: message);
       throw const RemoteTransportException(message);
     } on RemoteBridgeException catch (error) {
+      if (error.code == 'IROH_TIMEOUT') {
+        const message = '连接桌面超时，请检查网络后重试';
+        record(ok: false, code: 'TIMEOUT', message: message);
+        throw const RemoteTransportException(message);
+      }
       final message = '无法连接桌面：${error.message}';
       record(ok: false, code: 'BRIDGE', message: message);
       throw RemoteTransportException(message);

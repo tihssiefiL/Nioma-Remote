@@ -20,6 +20,7 @@ import computer.iroh.EndpointTicket
 import computer.iroh.IrohAndroid
 import computer.iroh.SecretKey
 import computer.iroh.presetN0
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -81,6 +82,9 @@ class IrohBridge(private val context: Context) {
             try {
                 val value = runBlocking { dispatch(method, args) }
                 main.post { reply(value) }
+            } catch (error: RequestTimeoutException) {
+                Log.w(TAG, "$method timeout")
+                main.post { fail("IROH_TIMEOUT", error.message ?: "桌面响应超时") }
             } catch (error: Throwable) {
                 Log.w(TAG, "$method failed", error)
                 val detail = "${error.javaClass.simpleName}: ${error.message ?: error.javaClass.name}"
@@ -107,6 +111,7 @@ class IrohBridge(private val context: Context) {
                 args["endpointId"] as String,
                 args["path"] as String,
                 args["data"] as String?,
+                args["longPoll"] == true,
             )
             "path" -> path(args["endpointId"] as String)
             "relayStatus" -> endpoint.homeRelayStatus().map { relay ->
@@ -165,35 +170,80 @@ class IrohBridge(private val context: Context) {
         return EndpointAddr(EndpointId.fromString(desktopId), null, emptyList())
     }
 
-    private suspend fun request(endpoint: Endpoint, desktopId: String, path: String, data: String?): String {
+    private suspend fun request(
+        endpoint: Endpoint,
+        desktopId: String,
+        path: String,
+        data: String?,
+        longPoll: Boolean = false,
+    ): String {
         var conn = connections[desktopId]
         if (conn == null) {
             connect(endpoint, desktopId, tickets[desktopId])
             conn = connections[desktopId] ?: throw IllegalStateException("未连接桌面")
         }
+        val readTimeoutMs = if (longPoll) LONG_POLL_READ_TIMEOUT_MS else FIRST_ATTEMPT_TIMEOUT_MS
         return try {
-            exchange(conn, path, data, FIRST_ATTEMPT_TIMEOUT_MS)
+            exchange(conn, path, data, FIRST_ATTEMPT_TIMEOUT_MS, readTimeoutMs)
+        } catch (timeout: RequestTimeoutException) {
+            if (longPoll) {
+                // 桌面长轮询最多等待约 6 秒；超过更长读取阈值仍无响应只让本次请求失败，
+                // 不据此拆掉整条连接，后续请求会继续复用并在确实失效时重连。
+                throw timeout
+            }
+            retryAfterReconnect(endpoint, desktopId, path, data, longPoll, timeout)
         } catch (first: Throwable) {
             // 连接可能已被对端关闭或网络切换失效：重建一次再试。
-            runCatching { conn.close(0L, "retry".toByteArray()) }
-            connections.remove(desktopId)
-            connect(endpoint, desktopId, tickets[desktopId])
-            val retry = connections[desktopId] ?: throw first
-            exchange(retry, path, data, REQUEST_TIMEOUT_MS)
+            retryAfterReconnect(endpoint, desktopId, path, data, longPoll, first)
         }
     }
 
-    private suspend fun exchange(conn: Connection, path: String, data: String?, timeoutMs: Long): String {
-        val stream = withTimeout(timeoutMs) { conn.openBi() }
+    private suspend fun retryAfterReconnect(
+        endpoint: Endpoint,
+        desktopId: String,
+        path: String,
+        data: String?,
+        longPoll: Boolean,
+        first: Throwable,
+    ): String {
+        connections.remove(desktopId)?.let { conn ->
+            runCatching { conn.close(0L, "retry".toByteArray()) }
+        }
+        connect(endpoint, desktopId, tickets[desktopId])
+        val retry = connections[desktopId] ?: throw first
+        return exchange(
+            retry,
+            path,
+            data,
+            REQUEST_TIMEOUT_MS,
+            if (longPoll) LONG_POLL_READ_TIMEOUT_MS else REQUEST_TIMEOUT_MS,
+        )
+    }
+
+    private suspend fun exchange(
+        conn: Connection,
+        path: String,
+        data: String?,
+        writeTimeoutMs: Long,
+        readTimeoutMs: Long,
+    ): String {
+        val stream = withTimeout(writeTimeoutMs) { conn.openBi() }
         val message = "{\"path\":${JSONObject.quote(path)},\"data\":${data ?: "null"}}"
         val payload = message.toByteArray()
-        withTimeout(timeoutMs) {
+        withTimeout(writeTimeoutMs) {
             stream.send().writeAll(payload)
             stream.send().finish()
         }
-        val reply = withTimeout(timeoutMs) { stream.recv().readToEnd(MAX_REPLY_BYTES) }
+        val reply = try {
+            withTimeout(readTimeoutMs) { stream.recv().readToEnd(MAX_REPLY_BYTES) }
+        } catch (error: TimeoutCancellationException) {
+            throw RequestTimeoutException()
+        }
         return reply.decodeToString()
     }
+
+    /** 单次读取等待超时：由调用方决定是重连重试还是只让本次长轮询失败。 */
+    private class RequestTimeoutException : Exception("桌面响应超时")
 
     private fun path(desktopId: String): Map<String, Any?>? {
         val conn = connections[desktopId] ?: return null
@@ -261,6 +311,9 @@ class IrohBridge(private val context: Context) {
         // 息屏后 Wi-Fi 省电会丢包：连接失效时快速失败并重连，避免等 25 秒才重试（及时提醒延迟目标 10 秒内）。
         private const val CONNECT_TIMEOUT_MS = 8_000L
         private const val FIRST_ATTEMPT_TIMEOUT_MS = 6_000L
+        // 桌面会话长轮询（sessions/get 带 cursor）运行中最多等待 6 秒再合并 100ms，
+        // 读取等待必须高于服务端挂起时间；其它请求仍保留 6 秒快速发现失效连接。
+        private const val LONG_POLL_READ_TIMEOUT_MS = 8_000L
         private const val REQUEST_TIMEOUT_MS = 15_000L
     }
 }

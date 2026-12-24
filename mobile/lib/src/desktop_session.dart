@@ -51,7 +51,7 @@ class DesktopSession {
         identity: identity,
         deviceId: profile.id,
         method: 'hello',
-        timeout: const Duration(seconds: 6),
+        timeout: const Duration(seconds: 12),
       );
       final info = RemoteHelloInfo.fromJson(asJsonMap(result));
       if (info.protocolVersion != 1) {
@@ -115,12 +115,18 @@ class DesktopSession {
   ) async {
     final last = previous.turns.lastOrNull;
     final data = asJsonMap(
-      await _rpc('sessions/get', {
-        'sessionId': previous.session.id,
-        'cursor': previous.cursor,
-        if (last != null && last.status == 'running' && last.id.isNotEmpty)
-          'liveRunId': last.id,
-      }),
+      await _rpc(
+        'sessions/get',
+        {
+          'sessionId': previous.session.id,
+          'cursor': previous.cursor,
+          if (last != null && last.status == 'running' && last.id.isNotEmpty)
+            'liveRunId': last.id,
+        },
+        null,
+        // 长轮询在运行中会话最多挂起约 6 秒，外层超时要覆盖原生重试与重建连接。
+        const Duration(seconds: 25),
+      ),
     );
     if (data['unchanged'] == true) return previous;
     return ConversationDetail(data, previous: previous);

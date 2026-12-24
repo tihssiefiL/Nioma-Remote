@@ -49,12 +49,14 @@ class IrohNet {
   static Future<Map<String, dynamic>> request(
     String endpointId,
     String path,
-    String? dataJson,
-  ) async {
+    String? dataJson, {
+    bool longPoll = false,
+  }) async {
     final raw = await _invoke<String>('request', {
       'endpointId': endpointId,
       'path': path,
       'data': dataJson,
+      'longPoll': longPoll,
     });
     Object? decoded;
     try {
@@ -139,7 +141,10 @@ class IrohNet {
     } on MissingPluginException {
       throw const RemoteBridgeException('当前平台不支持 Iroh 网络模块');
     } on PlatformException catch (error) {
-      throw RemoteBridgeException(error.message ?? error.code);
+      throw RemoteBridgeException(
+        error.message ?? error.code,
+        code: error.code,
+      );
     }
   }
 
@@ -157,8 +162,9 @@ class IrohNet {
 
 class RemoteBridgeException implements Exception {
   final String message;
+  final String? code;
 
-  const RemoteBridgeException(this.message);
+  const RemoteBridgeException(this.message, {this.code});
 
   @override
   String toString() => message;
