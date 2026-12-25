@@ -388,6 +388,17 @@ void main() {
       await tester.pump();
     }
 
+    testWidgets('Chat 首轮结束后续聊沿用原会话，显式声明 general 且不重复传工具配置', (tester) async {
+      final session = _ChatSession(running: false);
+      await pumpConversation(tester, session, general: false);
+      await tester.enterText(find.byType(TextField), '继续提问');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(session.calls, contains('send:project=null/scope=general/tools=null/session=g1/继续提问'));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('Chat 隐藏项目改动入口，显示工具开关与停止', (tester) async {
       final session = _ChatSession(running: true);
       await pumpConversation(tester, session);
@@ -671,7 +682,7 @@ class _ChatSession extends DesktopSession {
     String? draftId,
     String? requestId,
   }) async {
-    calls.add('send:project=$projectId/scope=$scope/tools=$tools/$content');
+    calls.add('send:project=$projectId/scope=$scope/tools=$tools/session=$sessionId/$content');
     return 'g-new';
   }
 }

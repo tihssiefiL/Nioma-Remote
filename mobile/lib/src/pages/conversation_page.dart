@@ -714,9 +714,13 @@ class _ConversationPageState extends State<ConversationPage>
     }
     try {
       await widget.session.sendConversation(
-        detail!.session.projectId,
+        // 通用会话没有项目：传 null 表示不带 projectId，配合下方 scope 声明范围。
+        _isGeneral ? null : detail!.session.projectId,
         text,
         sessionId: widget.id,
+        // 续聊沿用宿主返回的范围：通用会话必须显式声明 general，
+        // 否则电脑端会按项目会话校验 projectId 并返回参数错误。
+        scope: _isGeneral ? 'general' : null,
         attachmentIds: attachmentIds,
         requestId: _pendingRequestId,
       );
