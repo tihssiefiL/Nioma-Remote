@@ -68,11 +68,11 @@ void main() {
                 return null;
               case 'path':
                 return null;
-              case 'request':
+              case 'exchange':
                 final args = call.arguments as Map;
-                final longPoll = args['longPoll'] as bool?;
+                final longPoll = args['readTimeoutMs'] == 8000;
                 longPollFlags.add(longPoll);
-                if (longPoll == true) {
+                if (longPoll) {
                   throw PlatformException(
                     code: 'IROH_TIMEOUT',
                     message: '桌面响应超时',

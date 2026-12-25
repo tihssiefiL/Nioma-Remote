@@ -8,17 +8,13 @@ plugins {
 android {
     namespace = "com.nioma.nioma_remote"
     compileSdk = flutter.compileSdkVersion
-    // 各 Flutter 插件要求 NDK r27（向后兼容）；本机需通过 sdkmanager 安装该版本。
-    ndkVersion = "27.0.12077973"
+    // 各 Flutter 插件要求 NDK 28.2（向后兼容）；本机需通过 sdkmanager 安装该版本。
+    ndkVersion = "28.2.13676358"
 
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
-        sourceCompatibility = JavaVersion.VERSION_11
-        targetCompatibility = JavaVersion.VERSION_11
-    }
-
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_11.toString()
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
 
     defaultConfig {
@@ -40,6 +36,12 @@ android {
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
 

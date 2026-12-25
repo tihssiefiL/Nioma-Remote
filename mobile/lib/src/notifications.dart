@@ -19,6 +19,13 @@ const _modeKey = 'notify_mode';
 const _lastOkKey = 'notify_last_ok';
 const _lastErrorKey = 'notify_last_error';
 const _timelyHeartbeatKey = 'notify_timely_heartbeat';
+const _badgeKey = 'notify_badge';
+
+/// 清除 iOS 应用图标角标（Android 角标由系统按活动通知自动计数）。
+const _badgeChannel = MethodChannel('com.nioma.remote/notifications');
+
+/// 最小化应用到后台（测试通知用，模拟真实的后台通知场景）。
+const _deviceChannel = MethodChannel('com.nioma.remote/device');
 
 /// 及时提醒（Android 前台服务）的状态通道：只负责常驻通知与保活，不做网络请求。
 const _timelyChannel = MethodChannel('com.nioma.remote/timely');
@@ -292,6 +299,7 @@ Future<bool> setNotifications(KeyValueStore store, bool enable) async {
     await TimelyNotifications.instance.stop(store);
     await Workmanager().cancelByUniqueName(_job);
     await _plugin.cancelAll();
+    await clearNotificationBadge(store);
     return false;
   }
   final granted = Platform.isAndroid
@@ -348,28 +356,7 @@ class NotificationStatus {
 Future<NotificationStatus> notificationStatus(KeyValueStore store) async {
   final enabled = await notificationsEnabled(store);
   final mode = enabled ? (await store.read(_modeKey) ?? 'periodic') : 'off';
-  var granted = false;
-  try {
-    if (Platform.isAndroid) {
-      granted =
-          await _plugin
-              .resolvePlatformSpecificImplementation<
-                AndroidFlutterLocalNotificationsPlugin
-              >()
-              ?.areNotificationsEnabled() ??
-          false;
-    } else if (Platform.isIOS) {
-      final permissions = await _plugin
-          .resolvePlatformSpecificImplementation<
-            IOSFlutterLocalNotificationsPlugin
-          >()
-          ?.checkPermissions();
-      granted =
-          permissions?.isEnabled ?? false;
-    }
-  } catch (_) {
-    granted = false;
-  }
+  final granted = await _notificationPermissionGranted();
   return NotificationStatus(
     enabled: enabled,
     permissionGranted: granted,
@@ -380,6 +367,111 @@ Future<NotificationStatus> notificationStatus(KeyValueStore store) async {
         : await store.read(_lastErrorKey),
     timelySupported: Platform.isAndroid,
   );
+}
+
+NotificationDetails _notificationDetails({int? badgeNumber}) =>
+    NotificationDetails(
+      android: const AndroidNotificationDetails(
+        'nioma_updates',
+        '消息与审批',
+        importance: Importance.high,
+        priority: Priority.high,
+      ),
+      iOS: DarwinNotificationDetails(
+        presentAlert: true,
+        presentSound: true,
+        badgeNumber: badgeNumber,
+      ),
+    );
+
+/// App 回到前台 / 打开后清零 iOS 角标（与 Android 打开应用后角标消失的习惯一致）。
+Future<void> clearNotificationBadge(KeyValueStore store) async {
+  await store.write(_badgeKey, '0');
+  if (!Platform.isIOS) return;
+  try {
+    await _badgeChannel.invokeMethod<void>('setBadge', {'count': 0});
+  } catch (_) {
+    // 原生通道缺失或旧版本时忽略。
+  }
+}
+
+Future<bool> _notificationPermissionGranted() async {
+  try {
+    if (Platform.isAndroid) {
+      return await _plugin
+              .resolvePlatformSpecificImplementation<
+                AndroidFlutterLocalNotificationsPlugin
+              >()
+              ?.areNotificationsEnabled() ??
+          false;
+    }
+    if (Platform.isIOS) {
+      final permissions = await _plugin
+          .resolvePlatformSpecificImplementation<
+            IOSFlutterLocalNotificationsPlugin
+          >()
+          ?.checkPermissions();
+      return permissions?.isEnabled ?? false;
+    }
+  } catch (_) {
+    return false;
+  }
+  return false;
+}
+
+bool _minimizing = false;
+
+/// 把应用最小化到后台（测试通知用）。
+Future<void> _minimizeApp() async {
+  if (_minimizing) return;
+  _minimizing = true;
+  try {
+    await _deviceChannel.invokeMethod<void>('minimize');
+  } catch (_) {
+    // 平台不支持时忽略，通知仍会在前台弹出。
+  }
+}
+
+/// 设置页「发送测试通知」：先把应用切到后台，延迟 1 秒再弹本地通知，
+/// 模拟真实的「后台收到消息提醒」场景（也顺带验证角标）。
+/// 返回 null 表示已安排发送；否则返回提示原因。
+Future<String?> sendTestNotification(KeyValueStore store) async {
+  if (!await notificationsEnabled(store)) return '请先开启消息通知';
+  try {
+    await _init();
+    if (!await _notificationPermissionGranted()) {
+      return '请在系统设置中允许 Nioma 发送通知';
+    }
+    var badge = int.tryParse(await store.read(_badgeKey) ?? '') ?? 0;
+    badge += 1;
+    await store.write(_badgeKey, '$badge');
+    if (Platform.isIOS) {
+      // iOS 切到后台后 Dart 定时器可能随进程挂起，交给系统按 1 秒间隔触发。
+      await _badgeChannel.invokeMethod<void>('scheduleTest', {
+        'delaySeconds': 1,
+        'title': 'Nioma',
+        'body': '测试通知：消息提醒已可用',
+        'payload': 'test',
+        'badgeNumber': badge,
+      });
+      await _minimizeApp();
+    } else {
+      await _minimizeApp();
+      await Future<void>.delayed(const Duration(seconds: 1));
+      await _plugin.show(
+        payload: 'test',
+        id: DateTime.now().millisecondsSinceEpoch & 0x7fffffff,
+        title: 'Nioma',
+        body: '测试通知：消息提醒已可用',
+        notificationDetails: _notificationDetails(badgeNumber: badge),
+      );
+    }
+    return null;
+  } catch (e) {
+    return '发送测试通知失败：$e';
+  } finally {
+    _minimizing = false;
+  }
 }
 
 Future<void> notifyUpdates(
@@ -407,26 +499,18 @@ Future<void> notifyUpdates(
   // 只跳过弹出，已见事件照常写入，切到后台后不会把前台看过的积压事件补弹一遍。
   if (fresh.isNotEmpty && !foreground) {
     await _init();
+    var badge = int.tryParse(await store.read(_badgeKey) ?? '') ?? 0;
     for (final event in fresh) {
+      badge += 1;
       await _plugin.show(
         payload: event.payload(device),
         id: event.key.hashCode & 0x7fffffff,
         title: 'Nioma',
         body: event.body,
-        notificationDetails: const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'nioma_updates',
-            '消息与审批',
-            importance: Importance.high,
-            priority: Priority.high,
-          ),
-          iOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentSound: true,
-          ),
-        ),
+        notificationDetails: _notificationDetails(badgeNumber: badge),
       );
     }
+    await store.write(_badgeKey, '$badge');
   }
   // 已见集合只增不减（有界）：刷新、分页或重连后同一事件不会再次弹出。
   final merged = [...known, ...current.where((k) => !known.contains(k))];

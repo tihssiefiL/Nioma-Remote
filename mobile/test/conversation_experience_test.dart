@@ -188,9 +188,9 @@ void main() {
   testWidgets('同名模型按渠道区分，切换只改当前会话并带上期望值', (tester) async {
     final session = _ExperienceSession();
     await _pump(tester, session);
-    // 顶栏显示当前模型
-    expect(find.text('gpt-x'), findsOneWidget);
-    await tester.tap(find.text('gpt-x'));
+    // 输入框上方显示当前模型
+    expect(find.text('模型：gpt-x'), findsOneWidget);
+    await tester.tap(find.text('模型：gpt-x'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
     // 渠道分组：同名模型通过渠道名区分，不可用模型禁用
@@ -210,7 +210,7 @@ void main() {
   testWidgets('运行中禁止切换模型', (tester) async {
     final session = _ExperienceSession(running: true);
     await _pump(tester, session);
-    await tester.tap(find.text('gpt-x'));
+    await tester.tap(find.text('模型：gpt-x'));
     await tester.pump();
     expect(find.textContaining('回复进行中'), findsWidgets);
     expect(session.calls.where((c) => c.startsWith('model:')), isEmpty);
@@ -256,6 +256,7 @@ void main() {
     final session = _LegacySession();
     await _pump(tester, session);
     expect(find.text('排队发送'), findsNothing);
+    expect(find.textContaining('模型：'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
   group('排队结果状态提示（区分 queued / sending / sent / removed）', () {

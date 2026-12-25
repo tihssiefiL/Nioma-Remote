@@ -6,6 +6,27 @@
     <array><string>fetch</string><string>processing</string></array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array><string>com.nioma.remote.refresh</string></array>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneClassName</key>
+					<string>UIWindowScene</string>
+					<key>UISceneConfigurationName</key>
+					<string>flutter</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+					<key>UISceneStoryboardFile</key>
+					<string>Main</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -52,6 +73,6 @@
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描桌面 Nioma 的配对二维码</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于通过 Tailscale 连接已配对的电脑</string>
+	<string>用于通过 Iroh 直连同一局域网内已配对的电脑</string>
 </dict>
 </plist>

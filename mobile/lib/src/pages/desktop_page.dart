@@ -226,6 +226,7 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
     unawaited(_restore());
     unawaited(_loadPrefs());
     WidgetsBinding.instance.addObserver(this);
+    unawaited(clearNotificationBadge(widget.repository.store));
     tappedNotification.addListener(_onTap);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final initial = widget.initialNotification;
@@ -327,6 +328,7 @@ class _DesktopPageState extends State<DesktopPage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      unawaited(clearNotificationBadge(widget.repository.store));
       _refresh();
       _startTimer();
     } else {

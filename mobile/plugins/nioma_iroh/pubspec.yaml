@@ -1,11 +1,11 @@
 name: nioma_iroh
-description: Nioma 手机端原生 Iroh 网络桥插件；主引擎与后台隔离区共用同一 MethodChannel。
+description: Nioma 手机端原生 Iroh 网络桥插件（Android Kotlin / iOS Swift）；主引擎与后台隔离区共用同一 MethodChannel。
 version: 1.0.0
 publish_to: none
 
 environment:
   sdk: ^3.9.0
-  flutter: ">=3.3.0"
+  flutter: ">=3.44.0"
 
 dependencies:
   flutter:
@@ -16,4 +16,6 @@ flutter:
     platforms:
       android:
         package: com.nioma.iroh
+        pluginClass: NiomaIrohPlugin
+      ios:
         pluginClass: NiomaIrohPlugin

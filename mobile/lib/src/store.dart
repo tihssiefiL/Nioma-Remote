@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'conversation_cache.dart';
 import 'drafts.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -10,9 +12,28 @@ abstract class KeyValueStore {
   Future<void> delete(String key);
 }
 
-/// 手机安全存储：Android 走 Keystore 加密的私有存储，iOS 走 Keychain。
+/// iOS Keychain 可访问性：默认的 `unlocked` 在锁屏时读不到，
+/// 会导致锁屏期间的后台通知检查读不到配对档案和开关。
+const _iosStorageOptions = IOSOptions(
+  accessibility: KeychainAccessibility.first_unlock,
+);
+const _secureStorage = FlutterSecureStorage(iOptions: _iosStorageOptions);
+const _legacySecureStorage = FlutterSecureStorage();
+
+/// 旧版本用默认 `unlocked` 写入的 Keychain 项在锁屏时不可读：
+/// App 启动（此时已解锁）时把现有项逐项改写为 `first_unlock`。
+Future<void> migrateKeychainAccessibility() async {
+  if (!Platform.isIOS) return;
+  final all = await _legacySecureStorage.readAll();
+  for (final entry in all.entries) {
+    await _legacySecureStorage.delete(key: entry.key);
+    await _secureStorage.write(key: entry.key, value: entry.value);
+  }
+}
+
+/// 手机安全存储：Android 走 Keystore 加密的私有存储，iOS 走 Keychain（首次解锁后可读）。
 class SecureKeyValueStore implements KeyValueStore {
-  const SecureKeyValueStore([this.storage = const FlutterSecureStorage()]);
+  const SecureKeyValueStore([this.storage = _secureStorage]);
 
   final FlutterSecureStorage storage;
 

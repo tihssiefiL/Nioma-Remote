@@ -11,6 +11,12 @@ import 'src/widgets/launch_splash.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 旧版 Keychain 项可访问性是 unlocked，锁屏后台读不到；启动时迁移为 first_unlock。
+  try {
+    await migrateKeychainAccessibility();
+  } catch (_) {
+    // 迁移失败不阻塞启动，下次启动会再试。
+  }
   // 草稿在手机本地持久化：启动时读回再进入界面，避免恢复时覆盖用户已输入的文字。
   await DraftStore.instance.attach(const SecureKeyValueStore());
   runApp(const NiomaRemoteApp());

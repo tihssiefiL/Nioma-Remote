@@ -7,6 +7,7 @@ import 'package:flutter_markdown/flutter_markdown.dart';
 import '../api_client.dart';
 import '../desktop_session.dart';
 import '../format.dart';
+import '../link_opener.dart';
 import '../models.dart';
 import '../widgets/interaction_cards.dart';
 import '../widgets/error_banner.dart';
@@ -422,6 +423,7 @@ class _TaskDetailPageState extends State<TaskDetailPage>
               data: turn.text,
               selectable: true,
               styleSheet: _markdownStyle(theme),
+              onTapLink: (_, href, _) => openMarkdownLink(context, href),
             ),
         ],
       if (_progress != null || !task.isTerminal) _liveSection(context, task),
@@ -773,6 +775,7 @@ class _TaskDetailPageState extends State<TaskDetailPage>
                 data: result.summary,
                 selectable: true,
                 styleSheet: _markdownStyle(theme),
+                onTapLink: (_, href, _) => openMarkdownLink(context, href),
               ),
             const SizedBox(height: 10),
             Text(

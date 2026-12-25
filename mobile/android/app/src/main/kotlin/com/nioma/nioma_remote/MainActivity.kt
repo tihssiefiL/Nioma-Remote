@@ -34,6 +34,10 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "getDeviceInfo" -> result.success(deviceInfo())
+                "minimize" -> {
+                    moveTaskToBack(true)
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
         }

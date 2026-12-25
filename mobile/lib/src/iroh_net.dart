@@ -3,17 +3,34 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
-/// 手机端 Iroh 网络桥（Kotlin 原生模块）：设备身份、签名、连接与请求都经 MethodChannel 完成。
+/// 手机端 Iroh 网络桥：Android（Kotlin）与 iOS（Swift）实现同一组
+/// `com.nioma.remote/iroh` 通道方法，差异只在原生传输绑定（iroh-android / IrohLib），
+/// 协议编解码、重试、超时与长轮询策略统一在本文件，双端共用一份逻辑。
 ///
-/// - 设备公钥就是本机 iroh EndpointId（32 字节 Ed25519 公钥），私钥由 Android Keystore 包裹后留在原生侧；
-/// - 桌面把连接对端的 EndpointId 与登记设备公钥绑定校验，因此签名也必须用同一把 iroh 密钥；
-/// - 一条请求 = 一条双向流上的 `{ path, data }` JSON，回复 `{ code, body }`。
+/// 原生侧只提供传输原语：
+/// - `publicKey` / `sign`：设备身份就是本机 iroh EndpointId，私钥留在原生安全存储
+///   （Android Keystore 包裹 / iOS Keychain），不与 Dart 进程共享；
+/// - `connect {endpointId, ticket, timeoutMs}`：建立或复用一条到桌面的 QUIC 连接；
+/// - `exchange {endpointId, path, data, writeTimeoutMs, readTimeoutMs}`：在一条双向流上
+///   发一个 `{ path, data }` JSON 并读回 `{ code, body }`，只做一次尝试；
+/// - `disconnect` / `path` / `relayStatus` / `shutdown`。
+///
+/// 契约文档见 `plugins/nioma_iroh/README.md`。
 class IrohNet {
   static const MethodChannel _channel = MethodChannel('com.nioma.remote/iroh');
+
+  // 超时只在 Dart 定义，原生按参数执行，双端不会各自漂移。
+  static const int _connectTimeoutMs = 8000;
+  static const int _firstAttemptTimeoutMs = 6000;
+  // 桌面会话长轮询（sessions/get 带 cursor）运行中最多等待 6 秒再合并 100ms，
+  // 读取等待必须高于服务端挂起时间；其它请求仍保留 6 秒快速发现失效连接。
+  static const int _longPollReadTimeoutMs = 8000;
+  static const int _requestTimeoutMs = 15000;
 
   static String? _publicKeyB64;
   static final Map<String, Map<String, dynamic>> _paths =
       <String, Map<String, dynamic>>{};
+  static final Map<String, String?> _tickets = <String, String?>{};
 
   /// 本机设备公钥（base64 raw 32 字节），与 iroh EndpointId 一致。
   static Future<String> publicKey() async {
@@ -31,32 +48,74 @@ class IrohNet {
   }
 
   static Future<void> connect(String endpointId, String? ticket) async {
-    await _call('connect', {'endpointId': endpointId, 'ticket': ticket});
-    try {
-      final path = await _call('path', {'endpointId': endpointId});
-      if (path is Map) {
-        _paths[endpointId] = Map<String, dynamic>.from(path);
-      } else {
-        _paths.remove(endpointId);
-      }
-    } catch (_) {
-      _paths.remove(endpointId);
-      // 线路信息只用于展示，失败不影响连接。
-    }
+    if (ticket != null) _tickets[endpointId] = ticket;
+    await _call('connect', {
+      'endpointId': endpointId,
+      'ticket': _tickets[endpointId],
+      'timeoutMs': _connectTimeoutMs,
+    });
+    await _refreshPath(endpointId);
   }
 
   /// 发送一条请求：`dataJson` 是已编码的 JSON 文本；返回桌面回复的 body（已解析为 Map）。
+  ///
+  /// 首次尝试快速失败（6 秒）；失败后拆连接重连一次，再以 15 秒超时重试。
+  /// 长轮询自身读取超时只让本次请求失败，不拆连接也不重试。
   static Future<Map<String, dynamic>> request(
     String endpointId,
     String path,
     String? dataJson, {
     bool longPoll = false,
   }) async {
-    final raw = await _invoke<String>('request', {
+    final readTimeoutMs = longPoll
+        ? _longPollReadTimeoutMs
+        : _firstAttemptTimeoutMs;
+    try {
+      return await _exchange(
+        endpointId,
+        path,
+        dataJson,
+        _firstAttemptTimeoutMs,
+        readTimeoutMs,
+      );
+    } on RemoteBridgeException catch (error) {
+      // 当前平台没有原生实现等情况不重试。
+      if (error.code == null) rethrow;
+      if (longPoll && error.code == 'IROH_TIMEOUT') rethrow;
+      await _reconnect(endpointId);
+      return _exchange(
+        endpointId,
+        path,
+        dataJson,
+        _requestTimeoutMs,
+        longPoll ? _longPollReadTimeoutMs : _requestTimeoutMs,
+      );
+    }
+  }
+
+  static Future<void> _reconnect(String endpointId) async {
+    await disconnect(endpointId);
+    await _call('connect', {
+      'endpointId': endpointId,
+      'ticket': _tickets[endpointId],
+      'timeoutMs': _connectTimeoutMs,
+    });
+    await _refreshPath(endpointId);
+  }
+
+  static Future<Map<String, dynamic>> _exchange(
+    String endpointId,
+    String path,
+    String? dataJson,
+    int writeTimeoutMs,
+    int readTimeoutMs,
+  ) async {
+    final raw = await _invoke<String>('exchange', {
       'endpointId': endpointId,
       'path': path,
       'data': dataJson,
-      'longPoll': longPoll,
+      'writeTimeoutMs': writeTimeoutMs,
+      'readTimeoutMs': readTimeoutMs,
     });
     Object? decoded;
     try {
@@ -73,6 +132,20 @@ class IrohNet {
       throw FormatException('桌面返回了无法解析的响应（${reply['code']}）');
     }
     return Map<String, dynamic>.from(body);
+  }
+
+  static Future<void> _refreshPath(String endpointId) async {
+    try {
+      final path = await _call('path', {'endpointId': endpointId});
+      if (path is Map) {
+        _paths[endpointId] = Map<String, dynamic>.from(path);
+      } else {
+        _paths.remove(endpointId);
+      }
+    } catch (_) {
+      _paths.remove(endpointId);
+      // 线路信息只用于展示，失败不影响连接。
+    }
   }
 
   static Future<void> disconnect(String endpointId) async {

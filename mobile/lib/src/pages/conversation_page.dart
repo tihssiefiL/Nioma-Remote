@@ -7,6 +7,7 @@ import '../attachment_picker.dart';
 import '../attachments.dart';
 import '../drafts.dart';
 import '../format.dart';
+import '../link_opener.dart';
 import '../models.dart';
 import '../signing.dart';
 import '../widgets/attachment_chips.dart';
@@ -940,7 +941,11 @@ class _ConversationPageState extends State<ConversationPage>
         if (turn.text.isNotEmpty) ...[
           // 整条回复共享选择区域，避免每段都创建 EditableText。
           SelectionArea(
-            child: MarkdownBody(data: turn.text, styleSheet: markdownStyle),
+            child: MarkdownBody(
+              data: turn.text,
+              styleSheet: markdownStyle,
+              onTapLink: (_, href, _) => openMarkdownLink(context, href),
+            ),
           ),
           if (sentAt != null)
             Padding(
@@ -987,18 +992,6 @@ class _ConversationPageState extends State<ConversationPage>
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
-          if (data != null && widget.session.supportsModelSelect)
-            Padding(
-              padding: const EdgeInsets.only(right: 4),
-              child: TextButton(
-                onPressed: () => _setModel(),
-                child: Text(
-                  data.session.modelId ?? '默认模型',
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelLarge,
-                ),
-              ),
-            ),
           IconButton(
             tooltip: '刷新',
             onPressed: refresh,
@@ -1116,6 +1109,28 @@ class _ConversationPageState extends State<ConversationPage>
                               onPressed: _enqueueing ? null : _enqueue,
                               icon: const Icon(Icons.queue_play_next, size: 18),
                               label: const Text('排队发送'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    // 模型切换放在输入框上方，与新建会话页保持一致。
+                    if (widget.session.supportsModelSelect)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: TextButton.icon(
+                                  onPressed: _setModel,
+                                  icon: const Icon(Icons.memory, size: 18),
+                                  label: Text(
+                                    '模型：${data.session.modelId ?? '电脑默认'}',
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
                             ),
                           ],
                         ),

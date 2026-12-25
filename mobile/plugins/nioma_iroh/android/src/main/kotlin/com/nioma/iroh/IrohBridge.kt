@@ -82,9 +82,9 @@ class IrohBridge(private val context: Context) {
             try {
                 val value = runBlocking { dispatch(method, args) }
                 main.post { reply(value) }
-            } catch (error: RequestTimeoutException) {
+            } catch (error: TimeoutCancellationException) {
                 Log.w(TAG, "$method timeout")
-                main.post { fail("IROH_TIMEOUT", error.message ?: "桌面响应超时") }
+                main.post { fail("IROH_TIMEOUT", "桌面响应超时") }
             } catch (error: Throwable) {
                 Log.w(TAG, "$method failed", error)
                 val detail = "${error.javaClass.simpleName}: ${error.message ?: error.javaClass.name}"
@@ -103,15 +103,20 @@ class IrohBridge(private val context: Context) {
                 signature.use { Base64.encodeToString(it.toBytes(), Base64.NO_WRAP) }
             }
             "connect" -> {
-                connect(endpoint, args["endpointId"] as String, args["ticket"] as String?)
+                connect(
+                    endpoint,
+                    args["endpointId"] as String,
+                    args["ticket"] as String?,
+                    timeoutArg(args["timeoutMs"], DEFAULT_CONNECT_TIMEOUT_MS),
+                )
                 null
             }
-            "request" -> request(
-                endpoint,
+            "exchange" -> exchange(
                 args["endpointId"] as String,
                 args["path"] as String,
                 args["data"] as String?,
-                args["longPoll"] == true,
+                timeoutArg(args["writeTimeoutMs"], DEFAULT_REQUEST_TIMEOUT_MS),
+                timeoutArg(args["readTimeoutMs"], DEFAULT_REQUEST_TIMEOUT_MS),
             )
             "path" -> path(args["endpointId"] as String)
             "relayStatus" -> endpoint.homeRelayStatus().map { relay ->
@@ -149,11 +154,11 @@ class IrohBridge(private val context: Context) {
         return bound
     }
 
-    private suspend fun connect(endpoint: Endpoint, desktopId: String, ticket: String?) {
+    private suspend fun connect(endpoint: Endpoint, desktopId: String, ticket: String?, timeoutMs: Long) {
         tickets[desktopId] = ticket
         if (connections[desktopId] != null) return
         val addr = address(desktopId, ticket)
-        val conn = withTimeout(CONNECT_TIMEOUT_MS) { endpoint.connect(addr, ALPN) }
+        val conn = withTimeout(timeoutMs) { endpoint.connect(addr, ALPN) }
         val remote = conn.remoteId().toString()
         if (!remote.equals(desktopId, ignoreCase = true)) {
             runCatching { conn.close(0L, "wrong peer".toByteArray()) }
@@ -170,63 +175,15 @@ class IrohBridge(private val context: Context) {
         return EndpointAddr(EndpointId.fromString(desktopId), null, emptyList())
     }
 
-    private suspend fun request(
-        endpoint: Endpoint,
-        desktopId: String,
-        path: String,
-        data: String?,
-        longPoll: Boolean = false,
-    ): String {
-        var conn = connections[desktopId]
-        if (conn == null) {
-            connect(endpoint, desktopId, tickets[desktopId])
-            conn = connections[desktopId] ?: throw IllegalStateException("未连接桌面")
-        }
-        val readTimeoutMs = if (longPoll) LONG_POLL_READ_TIMEOUT_MS else FIRST_ATTEMPT_TIMEOUT_MS
-        return try {
-            exchange(conn, path, data, FIRST_ATTEMPT_TIMEOUT_MS, readTimeoutMs)
-        } catch (timeout: RequestTimeoutException) {
-            if (longPoll) {
-                // 桌面长轮询最多等待约 6 秒；超过更长读取阈值仍无响应只让本次请求失败，
-                // 不据此拆掉整条连接，后续请求会继续复用并在确实失效时重连。
-                throw timeout
-            }
-            retryAfterReconnect(endpoint, desktopId, path, data, longPoll, timeout)
-        } catch (first: Throwable) {
-            // 连接可能已被对端关闭或网络切换失效：重建一次再试。
-            retryAfterReconnect(endpoint, desktopId, path, data, longPoll, first)
-        }
-    }
-
-    private suspend fun retryAfterReconnect(
-        endpoint: Endpoint,
-        desktopId: String,
-        path: String,
-        data: String?,
-        longPoll: Boolean,
-        first: Throwable,
-    ): String {
-        connections.remove(desktopId)?.let { conn ->
-            runCatching { conn.close(0L, "retry".toByteArray()) }
-        }
-        connect(endpoint, desktopId, tickets[desktopId])
-        val retry = connections[desktopId] ?: throw first
-        return exchange(
-            retry,
-            path,
-            data,
-            REQUEST_TIMEOUT_MS,
-            if (longPoll) LONG_POLL_READ_TIMEOUT_MS else REQUEST_TIMEOUT_MS,
-        )
-    }
-
+    /** 单次交换：连接必须已由 `connect` 建立；重试与超时策略由 Dart 侧决定。 */
     private suspend fun exchange(
-        conn: Connection,
+        desktopId: String,
         path: String,
         data: String?,
         writeTimeoutMs: Long,
         readTimeoutMs: Long,
     ): String {
+        val conn = connections[desktopId] ?: throw IllegalStateException("未连接桌面")
         val stream = withTimeout(writeTimeoutMs) { conn.openBi() }
         val message = "{\"path\":${JSONObject.quote(path)},\"data\":${data ?: "null"}}"
         val payload = message.toByteArray()
@@ -234,16 +191,14 @@ class IrohBridge(private val context: Context) {
             stream.send().writeAll(payload)
             stream.send().finish()
         }
-        val reply = try {
-            withTimeout(readTimeoutMs) { stream.recv().readToEnd(MAX_REPLY_BYTES) }
-        } catch (error: TimeoutCancellationException) {
-            throw RequestTimeoutException()
-        }
+        val reply = withTimeout(readTimeoutMs) { stream.recv().readToEnd(MAX_REPLY_BYTES) }
         return reply.decodeToString()
     }
 
-    /** 单次读取等待超时：由调用方决定是重连重试还是只让本次长轮询失败。 */
-    private class RequestTimeoutException : Exception("桌面响应超时")
+    private fun timeoutArg(value: Any?, fallback: Long): Long {
+        val parsed = (value as? Number)?.toLong() ?: return fallback
+        return if (parsed > 0) parsed else fallback
+    }
 
     private fun path(desktopId: String): Map<String, Any?>? {
         val conn = connections[desktopId] ?: return null
@@ -308,12 +263,8 @@ class IrohBridge(private val context: Context) {
         private const val TAG = "NiomaIroh"
         private val ALPN = "nioma/remote/1".toByteArray()
         private const val MAX_REPLY_BYTES = 4_000_000u
-        // 息屏后 Wi-Fi 省电会丢包：连接失效时快速失败并重连，避免等 25 秒才重试（及时提醒延迟目标 10 秒内）。
-        private const val CONNECT_TIMEOUT_MS = 8_000L
-        private const val FIRST_ATTEMPT_TIMEOUT_MS = 6_000L
-        // 桌面会话长轮询（sessions/get 带 cursor）运行中最多等待 6 秒再合并 100ms，
-        // 读取等待必须高于服务端挂起时间；其它请求仍保留 6 秒快速发现失效连接。
-        private const val LONG_POLL_READ_TIMEOUT_MS = 8_000L
-        private const val REQUEST_TIMEOUT_MS = 15_000L
+        // 实际超时由 Dart 侧传入（共享一份策略）；这里的默认值只在参数缺失时兜底。
+        private const val DEFAULT_CONNECT_TIMEOUT_MS = 8_000L
+        private const val DEFAULT_REQUEST_TIMEOUT_MS = 15_000L
     }
 }

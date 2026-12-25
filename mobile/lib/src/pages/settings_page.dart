@@ -81,6 +81,14 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Future<void> _sendTestNotification() async {
+    final problem = await sendTestNotification(_repository.store);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(problem ?? '已安排测试通知：后台最小化后 1 秒弹出')),
+    );
+  }
+
   Future<void> _toggle(bool value) async {
     setState(() => _changing = true);
     try {
@@ -338,6 +346,13 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               value: _notify,
               onChanged: _changing ? null : _toggle,
+            ),
+            ListTile(
+              leading: const Icon(Icons.notification_add_outlined),
+              title: const Text('发送测试通知'),
+              subtitle: const Text('最小化到后台后延迟 1 秒弹出一条本地通知，验证权限、通道与角标'),
+              enabled: !_changing,
+              onTap: _sendTestNotification,
             ),
             if (status != null) ...[
               if (status.timelySupported)
