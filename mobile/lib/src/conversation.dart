@@ -16,6 +16,9 @@ class Conversation {
   /// 工具开关被锁定的原因（`running` / `pending` / `queued`）。
   final String? toolsLockedReason;
 
+  /// 完全自动模式是否开启（仅项目会话；能力 `auto-mode`）。
+  final bool autoMode;
+
   /// 当前活跃轮次 id：`sessions/stop` 必须带上它做精确匹配，空闲时为 null。
   final String? activeRunId;
 
@@ -55,16 +58,20 @@ class Conversation {
       toolsLockedReason = json['toolsLockedReason'] is String
           ? json['toolsLockedReason'] as String
           : null,
-      activeRunId = json['activeRunId'] is String &&
+      autoMode = json['autoMode'] == true,
+      activeRunId =
+          json['activeRunId'] is String &&
               (json['activeRunId'] as String).isNotEmpty
           ? json['activeRunId'] as String
           : null,
       running = json['running'] == true,
-      channelId = json['channelId'] is String &&
+      channelId =
+          json['channelId'] is String &&
               (json['channelId'] as String).isNotEmpty
           ? json['channelId'] as String
           : null,
-      modelId = json['modelId'] is String && (json['modelId'] as String).isNotEmpty
+      modelId =
+          json['modelId'] is String && (json['modelId'] as String).isNotEmpty
           ? json['modelId'] as String
           : null,
       starred = json['starred'] == true,
@@ -94,11 +101,24 @@ class ConversationList {
 class ConversationStep {
   final String name, status;
   final int? durationMs;
+
+  /// 工具参数的安全摘要（命令 / 路径 / 模式等）；旧版电脑不返回。
+  final String? inputSummary;
+
+  /// 工具输出摘要（已截断）；旧版电脑或尚无输出时缺省。
+  final String? output;
   ConversationStep(Map<String, dynamic> data)
     : name = data['name'] as String,
       status = data['status'] as String,
-      durationMs = data['durationMs'] as int?;
+      durationMs = data['durationMs'] as int?,
+      inputSummary = _nonEmptyString(data['inputSummary']),
+      output = _nonEmptyString(data['output']);
+
+  bool get hasDetails => inputSummary != null || output != null;
 }
+
+String? _nonEmptyString(Object? value) =>
+    value is String && value.isNotEmpty ? value : null;
 
 class ConversationTurn {
   final String id, input, text, status, thinking, phase;
@@ -154,6 +174,9 @@ class ConversationDetail {
   /// 电脑端该会话的排队快照（queue-append 能力）：排队项与是否暂停。
   final List<RemoteQueueItem> queue;
   final bool queuePaused;
+
+  /// 当前会话的步骤计划（session-tasks 能力）；旧版电脑为空。
+  final List<RemoteSessionTaskItem> tasks;
   ConversationDetail(Map<String, dynamic> data, {ConversationDetail? previous})
     : session = Conversation(asJsonMap(data['session'])),
       cursor = data['cursor'] as String?,
@@ -162,8 +185,18 @@ class ConversationDetail {
           RemoteInteractionEntry.fromJson(asJsonMap(entry)),
       ],
       queue = _queue(data['queue']),
-      queuePaused = data['queue'] is Map && asJsonMap(data['queue'])['paused'] == true,
+      queuePaused =
+          data['queue'] is Map && asJsonMap(data['queue'])['paused'] == true,
+      tasks = _tasks(data['tasks']),
       turns = _turns(data, previous);
+
+  static List<RemoteSessionTaskItem> _tasks(Object? raw) {
+    if (raw is! List) return const <RemoteSessionTaskItem>[];
+    return [
+      for (final item in raw)
+        if (item is Map) RemoteSessionTaskItem.fromJson(asJsonMap(item)),
+    ];
+  }
 
   static List<RemoteQueueItem> _queue(Object? raw) {
     if (raw is! Map) return const <RemoteQueueItem>[];

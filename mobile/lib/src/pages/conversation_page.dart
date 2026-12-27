@@ -18,6 +18,8 @@ import '../widgets/error_banner.dart';
 import '../widgets/chat_composer.dart';
 import '../widgets/model_picker.dart';
 import '../widgets/tools_switch.dart';
+import '../widgets/session_tasks_panel.dart';
+import '../widgets/auto_mode_switch.dart';
 import 'turn_changes_page.dart';
 import 'attachment_page.dart';
 
@@ -287,7 +289,10 @@ class _ConversationPageState extends State<ConversationPage>
       final itemIndex = data.turns.length - 1 - forwardIndex;
       if (scroll.hasClients) {
         final position = scroll.position;
-        final estimate = (itemIndex * 120.0).clamp(0.0, position.maxScrollExtent);
+        final estimate = (itemIndex * 120.0).clamp(
+          0.0,
+          position.maxScrollExtent,
+        );
         scroll.jumpTo(estimate);
       }
       _scheduleHighlightScroll();
@@ -400,6 +405,7 @@ class _ConversationPageState extends State<ConversationPage>
   }
 
   bool _switchingTools = false;
+  bool _switchingAutoMode = false;
   bool _switchingModel = false;
   bool _enqueueing = false;
   String? _pendingEnqueueId;
@@ -421,6 +427,87 @@ class _ConversationPageState extends State<ConversationPage>
     if (session.toolsLocked) return '暂不可切换';
     if (sending) return '正在发送';
     return null;
+  }
+
+  /// 禁止切换全自动开关的原因（离线、切换中、正在发送）。
+  ///
+  /// 全自动在运行中也可以切换（正是要免审批时才需要），所以不像工具开关那样按
+  /// 运行中/等待交互锁定。
+  String? _autoModeLockedReason(ConversationDetail data) {
+    if (widget.offline || error != null) return '离线';
+    if (_switchingAutoMode) return '正在切换';
+    if (sending) return '正在发送';
+    return null;
+  }
+
+  /// 切换完全自动模式：开启前二次确认（说明只取消问人、不扩大授权边界），
+  /// 成功后按宿主状态刷新；失败按错误码提示并重读一次宿主状态。
+  Future<void> _setAutoMode(bool enabled) async {
+    final current = detail;
+    if (current == null || _switchingAutoMode) return;
+    if (current.session.autoMode == enabled) return;
+    final locked = _autoModeLockedReason(current);
+    if (locked != null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('暂不能切换全自动：$locked')));
+      return;
+    }
+    if (enabled) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('开启全自动模式'),
+          content: const Text(
+            '本会话不再弹出审批、方案确认与提问，全部自动通过。\n'
+            '文件与目录授权边界不变：未授权的路径仍然写不进去。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('开启全自动'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    setState(() => _switchingAutoMode = true);
+    try {
+      await widget.session.setConversationAutoMode(
+        widget.id,
+        enabled,
+        expectedAutoMode: current.session.autoMode,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(enabled ? '已开启全自动模式' : '已关闭全自动模式')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        final message = e is RemoteApiException
+            ? switch (e.code) {
+                'REMOTE_STATE_CHANGED' => '会话状态已变化，已重新读取电脑端状态',
+                'CAPABILITY_UNAVAILABLE' => '当前会话不支持全自动模式',
+                'REMOTE_METHOD_UNKNOWN' => '电脑端版本不支持全自动模式，请更新电脑端',
+                'REMOTE_SESSION_UNAVAILABLE' => '会话已删除或不可访问',
+                _ => '切换失败：${e.message}',
+              }
+            : '切换失败：$e';
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      }
+    } finally {
+      if (mounted) setState(() => _switchingAutoMode = false);
+      // 无论成功失败都重新读取宿主状态：不能把未知结果显示成成功。
+      await refresh();
+    }
   }
 
   /// 运行中、等待交互、切换未结束或离线时禁止切换模型。
@@ -476,9 +563,9 @@ class _ConversationPageState extends State<ConversationPage>
         expectedModelId: current.session.modelId,
       );
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已切换模型：${picked.displayLabel}')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已切换模型：${picked.displayLabel}')));
       if (updated.id.isNotEmpty) {
         // 以宿主返回的摘要为准刷新界面。
         unawaited(refresh());
@@ -536,12 +623,13 @@ class _ConversationPageState extends State<ConversationPage>
     if (!current.session.running) return;
     final runId = current.session.activeRunId;
     if (runId == null || runId.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('当前轮次已结束，请直接发送或刷新')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('当前轮次已结束，请直接发送或刷新')));
       return;
     }
-    if (_pendingEnqueueId == null || _pendingEnqueueSignature != '$runId|$text') {
+    if (_pendingEnqueueId == null ||
+        _pendingEnqueueSignature != '$runId|$text') {
       _pendingEnqueueId = newRequestId();
       _pendingEnqueueSignature = '$runId|$text';
     }
@@ -567,17 +655,15 @@ class _ConversationPageState extends State<ConversationPage>
         case 'sent':
           // 重试命中了先前已发出的同一条：不再排队，按已发出提示并清提交版本。
           _clearSubmittedDraft(text);
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('这条消息已发出，不再排队')),
-          );
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('这条消息已发出，不再排队')));
         default:
           _clearSubmittedDraft(text);
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                result.status == 'sending'
-                    ? '电脑端正在发送这条排队消息'
-                    : '已加入电脑端排队，按顺序发送',
+                result.status == 'sending' ? '电脑端正在发送这条排队消息' : '已加入电脑端排队，按顺序发送',
               ),
             ),
           );
@@ -698,6 +784,38 @@ class _ConversationPageState extends State<ConversationPage>
     }
   }
 
+  Future<void> _toggleSessionTask(RemoteSessionTaskItem task) async {
+    final current = detail;
+    if (current == null || current.session.running) return;
+    final next = task.isCompleted ? 'pending' : 'completed';
+    try {
+      await widget.session.setSessionTaskStatus(
+        widget.id,
+        task.id,
+        next,
+        expectedStatus: task.status,
+      );
+    } on RemoteApiException catch (e) {
+      if (!mounted) return;
+      final message = switch (e.code) {
+        'REMOTE_STATE_CHANGED' => '步骤状态已变化，已刷新',
+        'CAPABILITY_UNAVAILABLE' => '当前会话不支持切换步骤',
+        'REMOTE_METHOD_UNKNOWN' => '电脑端版本不支持切换步骤，请更新电脑端',
+        _ => '切换步骤失败：${e.message}',
+      };
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('切换步骤失败：$e')));
+    } finally {
+      if (mounted) await refresh();
+    }
+  }
+
   Future<void> send() async {
     final text = input.text.trim();
     if (_cached || sending || text.isEmpty || detail == null) return;
@@ -791,7 +909,15 @@ class _ConversationPageState extends State<ConversationPage>
         ..write(':')
         ..write(step.status)
         ..write(':')
-        ..write(step.durationMs);
+        ..write(step.durationMs)
+        ..write(':')
+        ..write(step.inputSummary?.length ?? 0)
+        ..write(':')
+        ..write(step.inputSummary?.hashCode ?? 0)
+        ..write(':')
+        ..write(step.output?.length ?? 0)
+        ..write(':')
+        ..write(step.output?.hashCode ?? 0);
     }
     for (final decision in turn.decisions) {
       buffer
@@ -1027,6 +1153,14 @@ class _ConversationPageState extends State<ConversationPage>
                         final forwardIndex = data.turns.length - 1 - i;
                         final turnId = data.turns[forwardIndex].id;
                         final child = _buildTurnItem(context, data, i);
+                        // 每轮挂稳定 key：新轮插入/轮询刷新时复用同一条目的
+                        // 展开状态，不会因为列表位移把折叠状态重置。
+                        final keyedChild = KeyedSubtree(
+                          key: ValueKey(
+                            'turn-${turnId.isNotEmpty ? turnId : 'index-$forwardIndex'}',
+                          ),
+                          child: child,
+                        );
                         if (turnId == _highlightTurnId) {
                           // 只有被定位的那一轮挂全局键：用来滚到可见位置并高亮。
                           return Container(
@@ -1040,10 +1174,13 @@ class _ConversationPageState extends State<ConversationPage>
                               horizontal: 6,
                               vertical: 4,
                             ),
-                            child: KeyedSubtree(key: _highlightKey, child: child),
+                            child: KeyedSubtree(
+                              key: _highlightKey,
+                              child: keyedChild,
+                            ),
                           );
                         }
-                        return child;
+                        return keyedChild;
                       },
                     ),
             ),
@@ -1056,9 +1193,11 @@ class _ConversationPageState extends State<ConversationPage>
                         data.interactions.isEmpty)
                       Text('电脑端有确认项，请稍后刷新', style: theme.textTheme.labelSmall),
                     if (data.queue.isNotEmpty)
-                      _QueueSummary(items: data.queue, paused: data.queuePaused),
-                    if (_isGeneral &&
-                        widget.session.supportsSetTools) ...[
+                      _QueueSummary(
+                        items: data.queue,
+                        paused: data.queuePaused,
+                      ),
+                    if (_isGeneral && widget.session.supportsSetTools) ...[
                       Row(
                         children: [
                           ToolsSwitch(
@@ -1074,24 +1213,45 @@ class _ConversationPageState extends State<ConversationPage>
                               widget.session.supportsStop)
                             TextButton.icon(
                               onPressed: _stop,
-                              icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                              icon: const Icon(
+                                Icons.stop_circle_outlined,
+                                size: 18,
+                              ),
                               label: const Text('停止'),
                             ),
                         ],
                       ),
-                    ] else if (data.session.running &&
-                        !_isGeneral &&
-                        widget.session.supportsStop)
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: TextButton.icon(
-                          onPressed: _stop,
-                          icon: const Icon(Icons.stop_circle_outlined, size: 18),
-                          label: const Text('停止'),
-                        ),
+                    ] else if ((!_isGeneral &&
+                            widget.session.supportsAutoMode) ||
+                        (data.session.running &&
+                            !_isGeneral &&
+                            widget.session.supportsStop))
+                      Row(
+                        children: [
+                          if (!_isGeneral && widget.session.supportsAutoMode)
+                            AutoModeSwitch(
+                              value: data.session.autoMode,
+                              onChanged: _autoModeLockedReason(data) == null
+                                  ? _setAutoMode
+                                  : null,
+                              lockedReason: _autoModeLockedReason(data),
+                              compact: true,
+                            ),
+                          const Spacer(),
+                          if (data.session.running &&
+                              !_isGeneral &&
+                              widget.session.supportsStop)
+                            TextButton.icon(
+                              onPressed: _stop,
+                              icon: const Icon(
+                                Icons.stop_circle_outlined,
+                                size: 18,
+                              ),
+                              label: const Text('停止'),
+                            ),
+                        ],
                       ),
-                    if (data.session.running &&
-                        widget.session.supportsEnqueue)
+                    if (data.session.running && widget.session.supportsEnqueue)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 6),
                         child: Row(
@@ -1135,14 +1295,24 @@ class _ConversationPageState extends State<ConversationPage>
                           ],
                         ),
                       ),
+                    SessionTasksPanel(
+                      tasks: data.tasks,
+                      running: data.session.running,
+                      onToggle:
+                          widget.session.supportsSessionTasks &&
+                              !_cached &&
+                              !widget.offline
+                          ? _toggleSessionTask
+                          : null,
+                    ),
                     ChatComposer(
                       controller: input,
                       focusNode: focusNode,
                       busy: sending || _hasUploading,
                       onSend: data.session.running ? null : send,
                       // 首版通用会话隐藏上传入口（不借用当前项目上传链路）。
-                      attachmentsEnabled: widget.session.supportsAttachments &&
-                          !_isGeneral,
+                      attachmentsEnabled:
+                          widget.session.supportsAttachments && !_isGeneral,
                       attachments: _attachments,
                       onAttach: _pickAttachments,
                       onRemoveAttachment: _removeAttachment,
@@ -1234,14 +1404,24 @@ class _QueueSummary extends StatelessWidget {
   }
 }
 
-class _TurnActivity extends StatelessWidget {
+class _TurnActivity extends StatefulWidget {
   const _TurnActivity({super.key, required this.turn});
   final ConversationTurn turn;
   @override
+  State<_TurnActivity> createState() => _TurnActivityState();
+}
+
+class _TurnActivityState extends State<_TurnActivity> {
+  /// 用户手动切换后固定；未操作时跟随运行状态（运行中展开，结束后收起）。
+  bool? _thinkingExpanded;
+  bool? _stepsExpanded;
+  final Set<int> _expandedSteps = <int>{};
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final turn = widget.turn;
     final live = turn.status == 'running';
-    final thinking = live && turn.phase == 'thinking';
     final running = turn.steps.where((s) => s.status == 'running').lastOrNull;
     final phase = switch (turn.phase) {
       'thinking' => '正在思考…',
@@ -1250,6 +1430,8 @@ class _TurnActivity extends StatelessWidget {
       'writing' => '正在回复…',
       _ => '正在处理…',
     };
+    final thinkingOpen = _thinkingExpanded ?? live;
+    final stepsOpen = _stepsExpanded ?? live;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1264,12 +1446,11 @@ class _TurnActivity extends StatelessWidget {
             ),
           ),
         if (turn.thinking.isNotEmpty)
-          ExpansionTile(
-            key: ValueKey(thinking),
-            initiallyExpanded: thinking,
-            tilePadding: EdgeInsets.zero,
-            title: const Text('思考过程'),
+          _CollapsibleSection(
             leading: const Icon(Icons.psychology_outlined),
+            title: '思考过程',
+            expanded: thinkingOpen,
+            onToggle: () => setState(() => _thinkingExpanded = !thinkingOpen),
             children: [
               ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 208),
@@ -1288,34 +1469,24 @@ class _TurnActivity extends StatelessWidget {
             ],
           ),
         if (turn.steps.isNotEmpty)
-          ExpansionTile(
-            initiallyExpanded: live,
-            tilePadding: EdgeInsets.zero,
+          _CollapsibleSection(
             leading: const Icon(Icons.terminal_rounded),
-            title: Text('工具调用（${turn.steps.length}）'),
+            title: '工具调用（${turn.steps.length}）',
+            expanded: stepsOpen,
+            onToggle: () => setState(() => _stepsExpanded = !stepsOpen),
             children: [
-              for (final step in turn.steps)
-                ListTile(
-                  dense: true,
-                  leading: Icon(
-                    switch (step.status) {
-                      'running' => Icons.timelapse,
-                      'ok' => Icons.check_circle_outline,
-                      _ => Icons.error_outline,
-                    },
-                    color: step.status == 'error'
-                        ? theme.colorScheme.error
-                        : null,
-                  ),
-                  title: Text(step.name),
-                  trailing: Text(switch (step.status) {
-                    'running' => '执行中',
-                    'ok' =>
-                      step.durationMs == null
-                          ? '已完成'
-                          : '已完成 · ${step.durationMs} ms',
-                    _ => '失败',
-                  }),
+              for (final (index, step) in turn.steps.indexed)
+                _StepTile(
+                  key: ValueKey('step-$index-${step.name}'),
+                  step: step,
+                  expanded: _expandedSteps.contains(index),
+                  onToggle: step.hasDetails
+                      ? () => setState(() {
+                          if (!_expandedSteps.remove(index)) {
+                            _expandedSteps.add(index);
+                          }
+                        })
+                      : null,
                 ),
             ],
           ),
@@ -1326,6 +1497,165 @@ class _TurnActivity extends StatelessWidget {
           ),
         if (turn.steps.isNotEmpty || turn.thinking.isNotEmpty)
           const SizedBox(height: 10),
+      ],
+    );
+  }
+}
+
+/// 自控展开状态的折叠区：轮询刷新不会重建内部 ExpansionTile 状态。
+class _CollapsibleSection extends StatelessWidget {
+  const _CollapsibleSection({
+    required this.leading,
+    required this.title,
+    required this.expanded,
+    required this.onToggle,
+    required this.children,
+  });
+  final Widget leading;
+  final String title;
+  final bool expanded;
+  final VoidCallback onToggle;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(
+          button: true,
+          expanded: expanded,
+          child: InkWell(
+            onTap: onToggle,
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Row(
+                children: [
+                  leading,
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(title, style: theme.textTheme.titleSmall),
+                  ),
+                  Icon(
+                    expanded ? Icons.expand_less : Icons.expand_more,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (expanded) ...children,
+      ],
+    );
+  }
+}
+
+class _StepTile extends StatelessWidget {
+  const _StepTile({
+    super.key,
+    required this.step,
+    required this.expanded,
+    this.onToggle,
+  });
+  final ConversationStep step;
+  final bool expanded;
+  final VoidCallback? onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final statusText = switch (step.status) {
+      'running' => '执行中',
+      'ok' => step.durationMs == null ? '已完成' : '已完成 · ${step.durationMs} ms',
+      _ => '失败',
+    };
+    final summary = step.inputSummary;
+    final output = step.output;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(switch (step.status) {
+            'running' => Icons.timelapse,
+            'ok' => Icons.check_circle_outline,
+            _ => Icons.error_outline,
+          }, color: step.status == 'error' ? theme.colorScheme.error : null),
+          title: Text(step.name),
+          subtitle: summary == null
+              ? null
+              : Text(
+                  summary,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                statusText,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: step.status == 'error'
+                      ? theme.colorScheme.error
+                      : null,
+                ),
+              ),
+              if (onToggle != null) ...[
+                const SizedBox(width: 4),
+                Icon(
+                  expanded ? Icons.expand_less : Icons.expand_more,
+                  size: 18,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ],
+            ],
+          ),
+          onTap: onToggle,
+        ),
+        if (expanded && step.hasDetails)
+          Container(
+            margin: const EdgeInsets.only(left: 32, bottom: 8),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (summary != null)
+                  SelectableText(
+                    summary,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                if (summary != null && output != null)
+                  const SizedBox(height: 6),
+                if (output != null)
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 200),
+                    child: SingleChildScrollView(
+                      primary: false,
+                      child: SelectableText(
+                        output,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontFamily: 'monospace',
+                          height: 1.45,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
       ],
     );
   }

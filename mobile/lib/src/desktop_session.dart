@@ -33,10 +33,12 @@ class DesktopSession {
   bool get supportsTurnChanges => _hello?.supportsTurnChanges ?? false;
   bool get supportsGeneralSessions => _hello?.supportsGeneralSessions ?? false;
   bool get supportsSetTools => _hello?.supportsSetTools ?? false;
+  bool get supportsAutoMode => _hello?.supportsAutoMode ?? false;
   bool get supportsStop => _hello?.supportsStop ?? false;
   bool get supportsModelSelect => _hello?.supportsModelSelect ?? false;
   bool get supportsEnqueue => _hello?.supportsEnqueue ?? false;
   bool get supportsSearch => _hello?.supportsSearch ?? false;
+  bool get supportsSessionTasks => _hello?.supportsSessionTasks ?? false;
   RemoteAttachmentLimits? get attachmentLimits => _hello?.attachments;
 
   /// 确保已完成握手（hello），拿到能力声明；旧电脑不返回 capabilities 时为空列表。
@@ -471,6 +473,20 @@ class DesktopSession {
     return Conversation(asJsonMap(result));
   }
 
+  /// 切换项目会话的完全自动模式：幂等设置目标值；expectedAutoMode 与宿主不一致时报错刷新。
+  Future<Conversation> setConversationAutoMode(
+    String sessionId,
+    bool autoMode, {
+    bool? expectedAutoMode,
+  }) async {
+    final result = await _rpc('sessions/setAutoMode', {
+      'sessionId': sessionId,
+      'autoMode': autoMode,
+      if (expectedAutoMode != null) 'expectedAutoMode': expectedAutoMode,
+    });
+    return Conversation(asJsonMap(result));
+  }
+
   /// 会话搜索：范围（当前标签）、项目与归档过滤，游标分页；返回命中摘要与可用的 turnId。
   Future<({List<RemoteSearchHit> items, String? nextCursor})>
   searchConversations({
@@ -597,6 +613,22 @@ class DesktopSession {
   Future<WorkerTask> getTask(String taskId) async {
     final result = await _rpc('tasks/get', {'taskId': taskId});
     return WorkerTask.fromJson(asJsonMap(result));
+  }
+
+  /// 切换当前会话步骤计划的完成状态（仅空闲时可切换；冲突时由桌面拒绝）。
+  Future<RemoteSessionTaskItem> setSessionTaskStatus(
+    String sessionId,
+    String taskId,
+    String status, {
+    String? expectedStatus,
+  }) async {
+    final result = await _rpc('sessions/setTaskStatus', {
+      'sessionId': sessionId,
+      'taskId': taskId,
+      'status': status,
+      if (expectedStatus != null) 'expectedStatus': expectedStatus,
+    });
+    return RemoteSessionTaskItem.fromJson(asJsonMap(asJsonMap(result)['item']));
   }
 
   /// 只读任务提交：requestId 为幂等键，重试时复用同一 requestId 与同一内容。

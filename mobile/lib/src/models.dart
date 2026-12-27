@@ -632,6 +632,41 @@ class RemoteInteractionRespondResult {
       );
 }
 
+/* ------------------------------ 会话任务步骤 ------------------------------ */
+
+/// 当前会话的步骤计划项（`sessions/get.tasks`，能力 `session-tasks`）。
+class RemoteSessionTaskItem {
+  final String id;
+  final String text;
+  final String status;
+  final int order;
+  final String? blockReason;
+
+  const RemoteSessionTaskItem({
+    required this.id,
+    required this.text,
+    required this.status,
+    required this.order,
+    this.blockReason,
+  });
+
+  factory RemoteSessionTaskItem.fromJson(Map<String, dynamic> json) =>
+      RemoteSessionTaskItem(
+        id: _asString(json['id']),
+        text: _asString(json['text']),
+        status: _asString(json['status'], 'pending'),
+        order: _asInt(json['order']),
+        blockReason: json['blockReason'] is String &&
+                (json['blockReason'] as String).isNotEmpty
+            ? json['blockReason'] as String
+            : null,
+      );
+
+  bool get isCompleted => status == 'completed';
+  bool get isInProgress => status == 'in_progress';
+  bool get isBlocked => status == 'blocked';
+}
+
 /* ------------------------------ 实时进度 ------------------------------ */
 
 class RemoteTaskProgressStep {
@@ -942,6 +977,10 @@ class RemoteHelloInfo {
   bool get supportsSetTools =>
       supportsGeneralSessions && methods.contains('sessions/setTools');
 
+  /// 远程开关项目会话的完全自动模式（sessions/setAutoMode，摘要带 autoMode）。
+  bool get supportsAutoMode =>
+      has('auto-mode') && methods.contains('sessions/setAutoMode');
+
   /// 远程停止普通会话当前轮次（sessions/stop）。
   bool get supportsStop =>
       supportsGeneralSessions && methods.contains('sessions/stop');
@@ -959,6 +998,10 @@ class RemoteHelloInfo {
   /// 电脑端支持会话搜索（标题与已落盘正文，sessions/search）。
   bool get supportsSearch =>
       has('session-search') && methods.contains('sessions/search');
+
+  /// 电脑端支持会话步骤计划（sessions/get.tasks 与 sessions/setTaskStatus）。
+  bool get supportsSessionTasks =>
+      has('session-tasks') && methods.contains('sessions/setTaskStatus');
 }
 
 /// 电脑端返回的一条搜索命中（标题或正文片段，不含思维链与差异正文）。
